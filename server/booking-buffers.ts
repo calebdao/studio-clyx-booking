@@ -6,6 +6,7 @@ import {
   listEventsForSpace,
 } from "./google-calendar";
 import type { BookingDto } from "@shared/schema";
+import { detectStudioFromText } from "./studio-detect";
 
 // ---------------------------------------------------------------------------
 // Booking buffers: place a 30-min buffer event before and after a booking on the
@@ -51,18 +52,8 @@ const MONTHS: Record<string, number> = {
   jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11,
 };
 
-function detectStudio(text: string): SpaceId | null {
-  const rn = text.match(/studio\s*clyx\s*(iii|ii|i)\b/i);
-  if (rn) {
-    const r = rn[1].toLowerCase();
-    if (r === "iii") return "studio-3";
-    if (r === "ii") return "studio-2";
-    if (r === "i") return "studio-1";
-  }
-  if (/lincoln/i.test(text) || /mid[\s-]?century modern apartment/i.test(text))
-    return "lincoln-apartment";
-  return null;
-}
+// Shared with the Peerspace instructions flow (see server/studio-detect.ts).
+const detectStudio = detectStudioFromText;
 
 function parseDate(text: string): { y: number; mo: number; d: number } | null {
   const m = text.match(

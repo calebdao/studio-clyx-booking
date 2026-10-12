@@ -1,5 +1,6 @@
 import { storage } from "./storage";
 import { BOOKING_INSTRUCTION_KEYS } from "@shared/schema";
+import { detectStudioFromText } from "./studio-detect";
 
 // ---------------------------------------------------------------------------
 // Booking-confirmation handling: when Peerspace emails that a guest booked a
@@ -137,28 +138,10 @@ function valueAfter(text: string, label: string): string | null {
   return m ? m[1].trim().replace(/^\*+|\*+$/g, "").trim() || null : null;
 }
 
-// Identify the studio from the email — try the "STUDIO CLYX I/II/III" roman
-// numeral first, then the address/unit, then the listing name. Returns null if
-// we can't tell (caller flags it for a human rather than guessing a door code).
-function detectStudio(text: string): StudioKey | null {
-  const rn = text.match(/studio\s*clyx\s*(iii|ii|i)\b/i);
-  if (rn) {
-    const r = rn[1].toLowerCase();
-    if (r === "iii") return "studio-3";
-    if (r === "ii") return "studio-2";
-    if (r === "i") return "studio-1";
-  }
-  if (/#\s*321\b/.test(text) || /\bunit\s*#?\s*321\b/i.test(text)) return "studio-1";
-  if (/#\s*118\b/.test(text) || /\bunit\s*#?\s*118\b/i.test(text)) return "studio-2";
-  if (/lincoln\s+place/i.test(text)) return "lincoln-apartment";
-  const lc = text.toLowerCase();
-  if (lc.includes("natural light minimalist loft")) return "studio-1";
-  if (lc.includes("designer minimalist loft")) return "studio-2";
-  if (lc.includes("sunlit photo") || lc.includes("studio clyx iii")) return "studio-3";
-  if (lc.includes("cosy mid century") || lc.includes("mid century modern apartment"))
-    return "lincoln-apartment";
-  return null;
-}
+// Studio identification lives in server/studio-detect.ts, shared with the
+// Giggster buffer flow — both used to carry their own roman-numeral-only copy,
+// which failed on the live listing titles ("STUDIO CLYX 2 / ...").
+const detectStudio = detectStudioFromText;
 
 // Pull the booking START time (minutes since midnight, NY local) from the
 // "Date and time" block, e.g. "1:00 PM - 4:00 PM EDT" → 13:00 → 780.

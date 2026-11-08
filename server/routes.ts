@@ -389,6 +389,8 @@ async function computePreviewBaseTotal(args: {
   alcohol: boolean;
   addons: SelectedAddOn[];
   promoCode?: string | null;
+  // Per-customer single-use scopes redemption to this email.
+  guestEmail: string;
 }): Promise<number> {
   const baseRate = ACTIVITY_RATE_USD[args.activityId] ?? 0;
   const hours = Math.max(
@@ -414,6 +416,7 @@ async function computePreviewBaseTotal(args: {
     activityId: args.activityId,
     rawCode: args.promoCode ?? null,
     startIso: args.start,
+    guestEmail: args.guestEmail,
     bookings: await storage.listBookings(),
   }).discount;
   return (
@@ -532,25 +535,33 @@ export async function registerRoutes(
     }
   });
 
-  // Public, unauthenticated: whether a single-use promo code has already been
-  // redeemed. No guest PII in the response — just a boolean — so this is safe
-  // to expose. Lets the booking page tell a guest "this code has already been
-  // used" live, while they're still typing, rather than only discovering it
-  // after submitting: the final price computation (computePreviewBaseTotal /
-  // computeServerBaseTotal) silently drops the discount either way, same as
-  // any other promo that doesn't qualify, so without this check the guest's
-  // only sign something changed would be a lower-than-expected total on their
-  // receipt.
+  // Public, unauthenticated: whether a per-customer single-use promo code has
+  // already been used by the given email. Takes the caller's own email as a
+  // query param — the response reveals nothing about anyone else, since it
+  // only ever confirms "has THIS email (the one you supplied) used this code,"
+  // never who else has. Lets the booking page tell a guest "you've already
+  // used this code" live, while they're still typing, rather than only
+  // discovering it after submitting: the final price computation
+  // (computePreviewBaseTotal / computeServerBaseTotal) silently drops the
+  // discount either way, same as any other promo that doesn't qualify, so
+  // without this check the guest's only sign something changed would be a
+  // lower-than-expected total on their receipt.
   app.get("/api/promos/:code/redeemed", async (req, res, next) => {
     try {
       const code = String(req.params.code || "");
+      const email = String(req.query.email || "");
       if (!isPromoSingleUse(code)) {
         return res.json({ singleUse: false, redeemed: false });
+      }
+      if (!email.trim()) {
+        // No email to check against yet — can't determine redemption, and
+        // nothing is scoped to "nobody" so the honest answer is "not known".
+        return res.json({ singleUse: true, redeemed: false });
       }
       const bookings = await storage.listBookings();
       res.json({
         singleUse: true,
-        redeemed: isPromoRedeemedAmong(bookings, code),
+        redeemed: isPromoRedeemedAmong(bookings, code, email),
       });
     } catch (e) {
       next(e);
@@ -629,6 +640,7 @@ export async function registerRoutes(
           alcohol: input.alcohol,
           addons: resolvedAddons,
           promoCode: input.promoCode ?? null,
+          guestEmail: input.guest.email,
         });
         const piResult = await createDraftPaymentIntent({
           spaceId: input.spaceId,
@@ -924,6 +936,7 @@ export async function registerRoutes(
         alcohol: input.alcohol,
         addons: resolvedAddons,
         promoCode: input.promoCode ?? null,
+        guestEmail: input.guest.email,
       });
       const pi = await createRequestPaymentIntent({
         bookingId: booking.id,

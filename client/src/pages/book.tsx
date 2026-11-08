@@ -152,17 +152,22 @@ export default function BookPage() {
     [appliedPromo, selection, activityId, hours]
   );
 
-  // Single-use codes need a live DB check the client can't do on its own — this
-  // is the one thing promoEval above cannot know. Only queried once the local
-  // rules already say the code would apply, so this never fires for an invalid
-  // or out-of-window code.
+  // Single-use is per-customer (by email), so the live check needs the email
+  // the guest has typed — this is the one thing promoEval above cannot know on
+  // its own. Only queried once a plausible email exists and the local rules
+  // already say the code would apply, so this never fires for an invalid code,
+  // an out-of-window code, or before there's an email to check.
+  const emailLooksValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
   const { data: promoRedemption } = useQuery({
-    queryKey: ["promo-redeemed", appliedPromo],
+    queryKey: ["promo-redeemed", appliedPromo, email.trim().toLowerCase()],
     queryFn: () =>
-      apiRequest("GET", `/api/promos/${encodeURIComponent(appliedPromo!)}/redeemed`).then(
-        (r) => r.json() as Promise<{ singleUse: boolean; redeemed: boolean }>
-      ),
-    enabled: !!appliedPromo && !!promoEval?.applied,
+      apiRequest(
+        "GET",
+        `/api/promos/${encodeURIComponent(appliedPromo!)}/redeemed?email=${encodeURIComponent(
+          email.trim()
+        )}`
+      ).then((r) => r.json() as Promise<{ singleUse: boolean; redeemed: boolean }>),
+    enabled: !!appliedPromo && !!promoEval?.applied && emailLooksValid,
     staleTime: 10_000,
   });
   const promoAlreadyRedeemed = !!promoEval?.applied && !!promoRedemption?.redeemed;
@@ -1088,7 +1093,7 @@ export default function BookPage() {
                       data-testid="text-promo-status"
                     >
                       {promoAlreadyRedeemed
-                        ? "This code has already been used."
+                        ? "You've already used this code."
                         : breakdown?.promoApplied
                         ? promoEval.reason
                         : promoEval.reason || "That promo code isn’t valid."}

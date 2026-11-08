@@ -199,11 +199,13 @@ export interface PromoRule {
   activityIds?: string[]; // limit to these activities; omit = any activity
   sessionStart?: string; // NY date (YYYY-MM-DD) inclusive lower bound; omit = none
   sessionEnd?: string; // NY date inclusive upper bound; omit = never expires
-  // Redeemable by only ONE booking at a time. Enforced server-side only (it
-  // requires reading other bookings, which this pure module can't do) — see
-  // server/promo-redemption.ts. "Redeemed" means some OTHER booking currently
-  // references this code and isn't rejected or an expired hold, so a lapsed
-  // hold frees the code again with no cleanup job needed.
+  // Redeemable once PER CUSTOMER (by email), not once globally — a different
+  // guest gets their own use. Enforced server-side only (it requires reading
+  // other bookings, which this pure module can't do) — see
+  // server/promo-redemption.ts. "Redeemed" means some OTHER booking from the
+  // SAME email currently references this code and isn't rejected or an
+  // expired hold, so a lapsed hold frees it again for that guest with no
+  // cleanup job needed.
   singleUse?: boolean;
 }
 

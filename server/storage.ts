@@ -427,6 +427,8 @@ function computeServerBaseTotal(args: {
   alcohol: boolean;
   addons: SelectedAddOn[];
   promoCode?: string | null;
+  // Per-customer single-use scopes redemption to this email.
+  guestEmail: string;
   /** Booking id to exclude from the single-use redemption check — pass the
    *  row's own id when re-pricing an existing booking so it never counts
    *  itself as a prior redemption of its own code. */
@@ -456,6 +458,7 @@ function computeServerBaseTotal(args: {
     activityId: args.activityId,
     rawCode: args.promoCode ?? null,
     startIso: args.start,
+    guestEmail: args.guestEmail,
     bookings: existingRows.map(rowToDto),
     excludeBookingId: args.excludeBookingId,
   });
@@ -746,6 +749,7 @@ export class DatabaseStorage implements IStorage {
       alcohol: input.alcohol ?? false,
       addons: resolvedAddons,
       promoCode: input.promoCode ?? null,
+      guestEmail: input.guest.email,
     });
     const promoCode = promo.applied ? promo.code : null;
     const cardFeeAmount =

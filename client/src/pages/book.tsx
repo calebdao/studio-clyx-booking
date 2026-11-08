@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { apiRequest } from "@/lib/queryClient";
 import {
   evaluatePromo,
   promoIsActive,
@@ -138,6 +140,37 @@ export default function BookPage() {
     return list;
   }, [addOnCatalog, addonQty]);
 
+  // Evaluate the applied promo against the selected session for a status message.
+  // `hours` is included so a minHours-gated code (e.g. FREEHOUR) shows "needs a
+  // 3+ hour booking" live, while the guest is still picking a time, rather than
+  // only at submit.
+  const promoEval = useMemo(
+    () =>
+      appliedPromo && selection
+        ? evaluatePromo(appliedPromo, selection.start.toISOString(), activityId, hours)
+        : null,
+    [appliedPromo, selection, activityId, hours]
+  );
+
+  // Single-use codes need a live DB check the client can't do on its own — this
+  // is the one thing promoEval above cannot know. Only queried once the local
+  // rules already say the code would apply, so this never fires for an invalid
+  // or out-of-window code.
+  const { data: promoRedemption } = useQuery({
+    queryKey: ["promo-redeemed", appliedPromo],
+    queryFn: () =>
+      apiRequest("GET", `/api/promos/${encodeURIComponent(appliedPromo!)}/redeemed`).then(
+        (r) => r.json() as Promise<{ singleUse: boolean; redeemed: boolean }>
+      ),
+    enabled: !!appliedPromo && !!promoEval?.applied,
+    staleTime: 10_000,
+  });
+  const promoAlreadyRedeemed = !!promoEval?.applied && !!promoRedemption?.redeemed;
+
+  // Outside standard hours this isn't an instant booking — it's a request the
+  // operator accepts or declines, and no money moves until they do. Mirrors the
+  // server's own check, which is authoritative.
+
   const breakdown = useMemo<PriceBreakdown | null>(() => {
     if (!isComplete) return null;
     return computePriceBreakdown({
@@ -148,7 +181,12 @@ export default function BookPage() {
       activityId,
       addons: selectedAddOns,
       paymentMethod,
-      promoCode: appliedPromo,
+      // Drop the code locally once we know it's already been redeemed, so the
+      // displayed total matches what the server will actually charge — the
+      // server silently drops an invalid/used code the same way, and showing a
+      // discount here that won't be honored would mean the guest sees one price
+      // and pays another.
+      promoCode: promoAlreadyRedeemed ? null : appliedPromo,
       startIso: selection?.start.toISOString() ?? null,
     });
   }, [
@@ -159,6 +197,7 @@ export default function BookPage() {
     alcohol,
     activityId,
     selectedAddOns,
+    promoAlreadyRedeemed,
     paymentMethod,
     appliedPromo,
     selection,
@@ -185,18 +224,6 @@ export default function BookPage() {
       .toLowerCase();
   }, [addOnCatalog]);
 
-  // Evaluate the applied promo against the selected session for a status message.
-  const promoEval = useMemo(
-    () =>
-      appliedPromo && selection
-        ? evaluatePromo(appliedPromo, selection.start.toISOString(), activityId)
-        : null,
-    [appliedPromo, selection]
-  );
-
-  // Outside standard hours this isn't an instant booking — it's a request the
-  // operator accepts or declines, and no money moves until they do. Mirrors the
-  // server's own check, which is authoritative.
   const isRequest = useMemo(
     () =>
       isComplete && selection
@@ -1060,7 +1087,9 @@ export default function BookPage() {
                       }`}
                       data-testid="text-promo-status"
                     >
-                      {breakdown?.promoApplied
+                      {promoAlreadyRedeemed
+                        ? "This code has already been used."
+                        : breakdown?.promoApplied
                         ? promoEval.reason
                         : promoEval.reason || "That promo code isn’t valid."}
                     </p>

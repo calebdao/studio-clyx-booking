@@ -46,6 +46,8 @@ import {
   listEventsForSpace,
 } from "./google-calendar";
 import { bookingBlocksAvailability } from "@shared/availability";
+import { applyPromoWithRedemption } from "./promo-redemption";
+import type { PromoResult } from "@shared/schema";
 import {
   requiresApprovalForWindow,
   REQUEST_HOLD_DURATION_MINUTES,
@@ -414,6 +416,9 @@ function localGuestSurchargeRate(count: number): number {
   return GUEST_TIER_40_RATE;
 }
 
+// Resolves the promo ONCE — including the single-use redemption check — and
+// returns both the total and the code to persist on the row, so callers never
+// have to separately re-derive "did this actually apply" for storage.
 function computeServerBaseTotal(args: {
   activityId: string;
   start: string;
@@ -422,7 +427,11 @@ function computeServerBaseTotal(args: {
   alcohol: boolean;
   addons: SelectedAddOn[];
   promoCode?: string | null;
-}): number {
+  /** Booking id to exclude from the single-use redemption check — pass the
+   *  row's own id when re-pricing an existing booking so it never counts
+   *  itself as a prior redemption of its own code. */
+  excludeBookingId?: string;
+}): { total: number; promo: PromoResult } {
   const baseRate = ACTIVITY_RATE_USD[args.activityId] ?? 0;
   const hours = Math.max(
     0,
@@ -437,18 +446,30 @@ function computeServerBaseTotal(args: {
     (s, a) => s + (a.lineTotal ?? 0),
     0
   );
-  const promoDiscount = applyPromo({
+  // Direct, synchronous DB read (better-sqlite3 has no async I/O) — cheaper
+  // than going through the public async storage.listBookings() from within
+  // the same module.
+  const existingRows = db.select().from(bookings).all();
+  const promo = applyPromoWithRedemption({
     base,
     hours,
     activityId: args.activityId,
     rawCode: args.promoCode ?? null,
     startIso: args.start,
-  }).discount;
-  return (
+    bookings: existingRows.map(rowToDto),
+    excludeBookingId: args.excludeBookingId,
+  });
+  const total =
     Math.round(
-      (base + guestSurcharge + cleaningFee + alcoholFee + addonsTotal - promoDiscount) * 100
-    ) / 100
-  );
+      (base +
+        guestSurcharge +
+        cleaningFee +
+        alcoholFee +
+        addonsTotal -
+        promo.discount) *
+        100
+    ) / 100;
+  return { total, promo };
 }
 
 export interface IStorage {
@@ -715,19 +736,18 @@ export class DatabaseStorage implements IStorage {
     // chose Zelle this stays 0; when they chose card we gross up so Stripe's
     // fee is fully absorbed by the customer and the merchant nets the base.
     const paymentMethod = (input.paymentMethod ?? "zelle") as "zelle" | "card";
-    // Validate the promo server-side; only store it when it actually applies
-    // (correct code AND session date inside the window).
-    const promo = evaluatePromo(input.promoCode ?? null, input.start, input.activityId);
-    const promoCode = promo.applied ? promo.code : null;
-    const baseTotal = computeServerBaseTotal({
+    // Resolves the promo (date/activity/hours AND single-use redemption) and
+    // the total in one call — only store the code when it actually applied.
+    const { total: baseTotal, promo } = computeServerBaseTotal({
       activityId: input.activityId,
       start: input.start,
       end: input.end,
       guestCount: input.guestCount,
       alcohol: input.alcohol ?? false,
       addons: resolvedAddons,
-      promoCode,
+      promoCode: input.promoCode ?? null,
     });
+    const promoCode = promo.applied ? promo.code : null;
     const cardFeeAmount =
       paymentMethod === "card" ? computeCardSurcharge(baseTotal) : 0;
 
@@ -1104,7 +1124,30 @@ export class DatabaseStorage implements IStorage {
       googleEventId: null,
       googleCalendarId: null,
       paymentMethod: "card",
-      promoCode: args.promoCode ?? null,
+      // Re-derive whether the code actually applied rather than trusting
+      // whatever string the guest typed into the draft. The draft only carries
+      // the raw input (server/stripe.ts encodeDraftMetadata) — it does not
+      // re-run eligibility — so without this, a code typed on a booking that
+      // never qualified (wrong activity/date/hours) would still be written
+      // here. That would corrupt single-use tracking: the redemption check
+      // matches on this field, so it would falsely mark the code "used" by a
+      // booking that never got the discount. No redemption check needed here
+      // specifically — the charge was already locked in at draft/preview time
+      // (computePreviewBaseTotal), so this only affects the stored record.
+      promoCode: (() => {
+        const hours = Math.max(
+          0,
+          (new Date(args.end).getTime() - new Date(args.start).getTime()) /
+            36e5
+        );
+        const e = evaluatePromo(
+          args.promoCode ?? null,
+          args.start,
+          args.activityId,
+          hours
+        );
+        return e.applied ? e.code : null;
+      })(),
       cardFeeAmount: args.cardFeeAmount,
       paidAt: args.paidAt,
       stripePaymentIntentId: args.stripePaymentIntentId,

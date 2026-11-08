@@ -13,9 +13,11 @@ import {
   ALCOHOL_FEE,
   guestSurchargeRate,
   applyPromo,
+  isPromoSingleUse,
   type BookingDto,
   type SelectedAddOn,
 } from "@shared/schema";
+import { applyPromoWithRedemption, isPromoRedeemedAmong } from "./promo-redemption";
 import {
   integrationsStatus,
   pushBookingToCalendar,
@@ -377,7 +379,9 @@ async function resolveAddonsForBooking(
   return out;
 }
 
-function computePreviewBaseTotal(args: {
+// Async because the single-use redemption check needs the current bookings
+// list. Every call site is already inside an async handler.
+async function computePreviewBaseTotal(args: {
   activityId: string;
   start: string;
   end: string;
@@ -385,7 +389,7 @@ function computePreviewBaseTotal(args: {
   alcohol: boolean;
   addons: SelectedAddOn[];
   promoCode?: string | null;
-}): number {
+}): Promise<number> {
   const baseRate = ACTIVITY_RATE_USD[args.activityId] ?? 0;
   const hours = Math.max(
     0,
@@ -400,13 +404,17 @@ function computePreviewBaseTotal(args: {
     (s, a) => s + (a.lineTotal ?? 0),
     0
   );
-  // Promo discounts the hourly room rate (base) only.
-  const promoDiscount = applyPromo({
+  // Promo discounts the hourly room rate (base) only. This is the point the
+  // real charge amount is locked in (Stripe charges exactly this number), so
+  // single-use enforcement has to gate HERE, not just at webhook-confirmation
+  // time — by then the money has already moved.
+  const promoDiscount = applyPromoWithRedemption({
     base,
     hours,
     activityId: args.activityId,
     rawCode: args.promoCode ?? null,
     startIso: args.start,
+    bookings: await storage.listBookings(),
   }).discount;
   return (
     Math.round(
@@ -524,6 +532,31 @@ export async function registerRoutes(
     }
   });
 
+  // Public, unauthenticated: whether a single-use promo code has already been
+  // redeemed. No guest PII in the response — just a boolean — so this is safe
+  // to expose. Lets the booking page tell a guest "this code has already been
+  // used" live, while they're still typing, rather than only discovering it
+  // after submitting: the final price computation (computePreviewBaseTotal /
+  // computeServerBaseTotal) silently drops the discount either way, same as
+  // any other promo that doesn't qualify, so without this check the guest's
+  // only sign something changed would be a lower-than-expected total on their
+  // receipt.
+  app.get("/api/promos/:code/redeemed", async (req, res, next) => {
+    try {
+      const code = String(req.params.code || "");
+      if (!isPromoSingleUse(code)) {
+        return res.json({ singleUse: false, redeemed: false });
+      }
+      const bookings = await storage.listBookings();
+      res.json({
+        singleUse: true,
+        redeemed: isPromoRedeemedAmong(bookings, code),
+      });
+    } catch (e) {
+      next(e);
+    }
+  });
+
   // Operator-only: full booking records (guest contact details, pricing, etc.).
   // PIN-gated so guest PII is never exposed on the public feed above.
   app.get("/api/admin/bookings", requireAdmin, async (_req, res, next) => {
@@ -588,7 +621,7 @@ export async function registerRoutes(
         // Resolve addons & compute the base total server-side so the customer
         // sees authoritative numbers in the Stripe Element.
         const resolvedAddons = await resolveAddonsForBooking(input.addons);
-        const baseTotal = computePreviewBaseTotal({
+        const baseTotal = await computePreviewBaseTotal({
           activityId: input.activityId,
           start: input.start,
           end: input.end,
@@ -883,7 +916,7 @@ export async function registerRoutes(
     } | null = null;
     if (input.paymentMethod === "card") {
       const resolvedAddons = await resolveAddonsForBooking(input.addons);
-      const baseTotal = computePreviewBaseTotal({
+      const baseTotal = await computePreviewBaseTotal({
         activityId: input.activityId,
         start: input.start,
         end: input.end,

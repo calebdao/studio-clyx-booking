@@ -194,9 +194,17 @@ export interface PromoRule {
   label: string; // human-readable name for messages/receipts
   percent?: number; // percent off the base room rate
   flatRate?: number; // OR: set the eligible activity's hourly rate to this ($/hr)
+  freeHours?: number; // OR: discount this many hours' worth of the room rate
+  minHours?: number; // booking must be at least this long to qualify (with freeHours)
   activityIds?: string[]; // limit to these activities; omit = any activity
   sessionStart?: string; // NY date (YYYY-MM-DD) inclusive lower bound; omit = none
   sessionEnd?: string; // NY date inclusive upper bound; omit = never expires
+  // Redeemable by only ONE booking at a time. Enforced server-side only (it
+  // requires reading other bookings, which this pure module can't do) — see
+  // server/promo-redemption.ts. "Redeemed" means some OTHER booking currently
+  // references this code and isn't rejected or an expired hold, so a lapsed
+  // hold frees the code again with no cleanup job needed.
+  singleUse?: boolean;
 }
 
 export const PROMOS: PromoRule[] = [
@@ -216,7 +224,28 @@ export const PROMOS: PromoRule[] = [
     flatRate: 50,
     activityIds: ["production"],
   },
+  {
+    // One hour off the room rate on a 3+ hour booking, any activity, no
+    // expiration. Single-use: once one booking holds or has used this code,
+    // it stops applying for anyone else until that booking is rejected/expires.
+    code: "FREEHOUR",
+    label: "First Hour Free",
+    freeHours: 1,
+    minHours: 3,
+    singleUse: true,
+  },
 ];
+
+function findPromo(rawCode: string | null | undefined): PromoRule | null {
+  const code = (rawCode ?? "").trim().toUpperCase();
+  if (!code) return null;
+  return PROMOS.find((p) => p.code.toUpperCase() === code) ?? null;
+}
+
+/** True when a matched code is marked single-use. Unknown codes are not. */
+export function isPromoSingleUse(code: string): boolean {
+  return Boolean(findPromo(code)?.singleUse);
+}
 
 // The Independence Day code still drives the booking-page banner/autofill; these
 // aliases keep that UI unchanged. All pricing math flows through the PROMOS table.
@@ -269,15 +298,11 @@ function activityName(id: string): string {
   return id.charAt(0).toUpperCase() + id.slice(1);
 }
 
-function findPromo(rawCode: string | null | undefined): PromoRule | null {
-  const code = (rawCode ?? "").trim().toUpperCase();
-  if (!code) return null;
-  return PROMOS.find((p) => p.code.toUpperCase() === code) ?? null;
-}
-
 function promoDetail(promo: PromoRule): string {
   if (typeof promo.percent === "number") return `−${promo.percent}% room rate`;
   if (typeof promo.flatRate === "number") return `$${promo.flatRate}/hr room rate`;
+  if (typeof promo.freeHours === "number")
+    return `${promo.freeHours} hr${promo.freeHours === 1 ? "" : "s"} free`;
   return "";
 }
 
@@ -286,7 +311,10 @@ function promoDetail(promo: PromoRule): string {
 export function evaluatePromo(
   rawCode: string | null | undefined,
   startIso: string,
-  activityId?: string | null
+  activityId?: string | null,
+  /** Total booked hours. Required to evaluate a `minHours`-gated promo; a
+   *  promo with no minHours ignores this. */
+  hours?: number
 ): PromoEvaluation {
   const none = (reason = ""): PromoEvaluation => ({
     applied: false,
@@ -320,6 +348,16 @@ export function evaluatePromo(
     const names = promo.activityIds.map(activityName).join(" or ");
     return none(`${promo.label}: applies to ${names} bookings only.`);
   }
+  if (
+    typeof promo.minHours === "number" &&
+    (hours == null || hours < promo.minHours)
+  ) {
+    return none(
+      `${promo.label}: requires a booking of at least ${promo.minHours} hour${
+        promo.minHours === 1 ? "" : "s"
+      }.`
+    );
+  }
   return {
     applied: true,
     code: promo.code,
@@ -345,7 +383,7 @@ export function applyPromo(args: {
   rawCode: string | null | undefined;
   startIso: string;
 }): PromoResult {
-  const e = evaluatePromo(args.rawCode, args.startIso, args.activityId);
+  const e = evaluatePromo(args.rawCode, args.startIso, args.activityId, args.hours);
   if (!e.applied) return { ...e, discount: 0 };
   const promo = findPromo(e.code)!;
   let discount = 0;
@@ -356,6 +394,12 @@ export function applyPromo(args: {
     // gap from the original base. Never negative (a promo can't upcharge).
     const target = Math.round(promo.flatRate * args.hours * 100) / 100;
     discount = Math.max(0, Math.round((args.base - target) * 100) / 100);
+  } else if (typeof promo.freeHours === "number" && args.hours > 0) {
+    // Discount N hours' worth of the effective room rate (base / hours), capped
+    // at the booking's actual length so freeHours can't exceed what was booked.
+    const effectiveRate = args.base / args.hours;
+    const freeAmount = Math.min(promo.freeHours, args.hours) * effectiveRate;
+    discount = Math.max(0, Math.round(freeAmount * 100) / 100);
   }
   return { ...e, applied: discount > 0, discount };
 }

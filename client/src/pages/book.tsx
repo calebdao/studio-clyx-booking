@@ -32,7 +32,6 @@ import {
   selectedFromCatalog,
   SpaceId,
   SPACES,
-  ZELLE_RECIPIENT,
 } from "@/lib/booking-data";
 import { Scheduler } from "@/components/scheduler";
 import { Button } from "@/components/ui/button";
@@ -54,7 +53,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Copy, Check, ArrowRight, Mail, Phone, User, Tag, MapPin, Minus, Plus, Users, Wine, ShoppingBag, CreditCard, Banknote, Moon, ChevronDown, ChevronUp } from "lucide-react";
+import { Check, ArrowRight, Mail, Phone, User, Tag, MapPin, Minus, Plus, Users, Wine, ShoppingBag, CreditCard, Moon, ChevronDown, ChevronUp } from "lucide-react";
 import {
   fetchStripeIntentForBooking,
   useBookings,
@@ -107,7 +106,8 @@ export default function BookPage() {
   const [addonsOpen, setAddonsOpen] = useState(false);
   // Add-on whose full details are shown in a popup (null = closed).
   const [addonDetails, setAddonDetails] = useState<AddOnCatalogItem | null>(null);
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("zelle");
+  // Card is the only payment method offered now; nothing left to toggle.
+  const paymentMethod = "card" as const;
   const [promoOpen, setPromoOpen] = useState(false);
   const [promoInput, setPromoInput] = useState("");
   const [appliedPromo, setAppliedPromo] = useState<string | null>(null);
@@ -117,7 +117,6 @@ export default function BookPage() {
   const [heldBreakdown, setHeldBreakdown] = useState<PriceBreakdown | null>(null);
   const [stripeIntent, setStripeIntent] = useState<StripeIntentResult | null>(null);
   const [stripeError, setStripeError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
   const [policyAccepted, setPolicyAccepted] = useState(false);
 
   const space = useMemo(() => SPACES.find((s) => s.id === spaceId)!, [spaceId]);
@@ -335,7 +334,7 @@ export default function BookPage() {
 
       if (paymentMethod === "card" && !b._stripe) {
         setStripeError(
-          "Could not start card payment. Please refresh and try again, or pick Zelle."
+          "Could not start card payment. Please refresh and try again."
         );
       }
     } catch (err) {
@@ -346,12 +345,6 @@ export default function BookPage() {
         variant: "destructive",
       });
     }
-  }
-
-  function copyZelle() {
-    navigator.clipboard?.writeText(ZELLE_RECIPIENT).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
   }
 
   // hold expiry countdown
@@ -374,7 +367,7 @@ export default function BookPage() {
         </h1>
         <p className="mt-3 text-sm text-muted-foreground max-w-xl">
           Open 24/7. Two-hour minimum. Bookings up to twelve months out, with a seven-hour lead time.
-          Confirmation by Zelle.
+          Confirmed instantly by card.
         </p>
       </div>
 
@@ -1107,13 +1100,6 @@ export default function BookPage() {
                 </div>
               )}
 
-              <PaymentMethodPicker
-                value={paymentMethod}
-                onChange={setPaymentMethod}
-                subtotal={breakdown?.subtotal ?? 0}
-                cardFee={breakdown?.cardFee ?? 0}
-                disabled={createHoldPending}
-              />
               <CancellationPolicyNotice />
 
               <label className="flex items-start gap-2.5 rounded-md border border-card-border bg-background/35 p-3 text-xs leading-relaxed cursor-pointer">
@@ -1136,10 +1122,8 @@ export default function BookPage() {
                 >
                   <span className="font-semibold">This time needs our approval.</span>{" "}
                   Standard hours are {STANDARD_HOURS_LABEL}. We'll hold this slot and
-                  reply as soon as we can
-                  {paymentMethod === "card"
-                    ? " — your card is authorised but not charged until we accept."
-                    : " — no payment needed until we accept."}
+                  reply as soon as we can — your card is authorised but not
+                  charged until we accept.
                 </div>
               )}
 
@@ -1197,21 +1181,9 @@ export default function BookPage() {
           </div>
 
           <div className="mt-4 px-1 text-[11px] text-muted-foreground leading-relaxed">
-            {paymentMethod === "card" ? (
-              <>
-                Payment is collected by credit card at the time of booking via
-                Stripe. Slots are held for {HOLD_DURATION_MINUTES} minutes pending
-                payment.
-              </>
-            ) : (
-              <>
-                Payment is collected via Zelle to{" "}
-                <span className="font-mono text-foreground">{ZELLE_RECIPIENT}</span>{" "}
-                after you reserve. Slots are held for {HOLD_DURATION_MINUTES} minutes
-                pending confirmation. Payment confirmation typically takes
-                approximately 10–30 minutes.
-              </>
-            )}
+            Payment is collected by credit card via Stripe when you book. If
+            another guest completes payment for this slot first, your card is
+            never charged.
           </div>
         </aside>
       </div>
@@ -1344,49 +1316,27 @@ export default function BookPage() {
             <div className="text-eyebrow text-primary mb-1.5">
               {heldBooking?.requiresApproval
                 ? "Awaiting our approval"
-                : heldBooking?.paymentMethod === "card"
-                ? "One step left"
-                : "Hold confirmed"}
+                : "One step left"}
             </div>
             <DialogTitle className="tracking-tight">
               {heldBooking?.requiresApproval
-                ? heldBooking?.paymentMethod === "card"
-                  ? "Authorise your card to submit this request"
-                  : "Request submitted — we'll be in touch"
-                : heldBooking?.paymentMethod === "card"
-                ? "Pay by card to confirm your booking"
-                : "Send payment via Zelle to lock in your booking"}
+                ? "Authorise your card to submit this request"
+                : "Pay by card to confirm your booking"}
             </DialogTitle>
             <DialogDescription className="leading-relaxed pt-1">
               {heldBooking?.requiresApproval ? (
-                heldBooking?.paymentMethod === "card" ? (
-                  <>
-                    This time is outside our standard hours ({STANDARD_HOURS_LABEL}),
-                    so we review it by hand. Enter your card to submit the request —
-                    it's <strong>authorised, not charged</strong>. We only take
-                    payment if we accept, and if we can't host it the authorisation
-                    is released.
-                  </>
-                ) : (
-                  <>
-                    This time is outside our standard hours ({STANDARD_HOURS_LABEL}),
-                    so we review it by hand. <strong>Nothing is booked yet and no
-                    payment is needed.</strong> We're holding the slot, and if we can
-                    host it we'll email you payment details.
-                  </>
-                )
-              ) : heldBooking?.paymentMethod === "card" ? (
+                <>
+                  This time is outside our standard hours ({STANDARD_HOURS_LABEL}),
+                  so we review it by hand. Enter your card to submit the request —
+                  it's <strong>authorised, not charged</strong>. We only take
+                  payment if we accept, and if we can't host it the authorisation
+                  is released.
+                </>
+              ) : (
                 <>
                   Enter your card details below. Your booking is confirmed the
                   moment the payment clears, and you'll receive a confirmation
                   email right after.
-                </>
-              ) : (
-                <>
-                  We've placed a {HOLD_DURATION_MINUTES}-minute hold. Studio Clyx will
-                  confirm your booking once payment arrives — payment confirmation
-                  typically takes approximately 10–30 minutes, and you'll receive a
-                  confirmation email.
                 </>
               )}
             </DialogDescription>
@@ -1468,75 +1418,32 @@ export default function BookPage() {
             </div>
           )}
 
-          {/* Payment handoff — card or Zelle, based on what the customer chose */}
-          {heldBooking?.paymentMethod === "card" ? (
-            <div className="mt-3 space-y-2">
-              {stripeError && (
-                <div className="rounded-md border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">
-                  {stripeError}
+          {/* Payment handoff — card is the only method now. */}
+          <div className="mt-3 space-y-2">
+            {stripeError && (
+              <div className="rounded-md border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">
+                {stripeError}
+              </div>
+            )}
+            {stripeIntent && stripeIntent.clientSecret ? (
+              <StripePaymentBlock
+                clientSecret={stripeIntent.clientSecret}
+                publishableKey={stripeIntent.publishableKey ?? stripeConfig?.publishableKey ?? null}
+                customerTotal={stripeIntent.customerTotal ?? heldBreakdown?.total ?? 0}
+                cardFeeAmount={stripeIntent.cardFeeAmount ?? heldBreakdown?.cardFee ?? 0}
+                bookingId={heldBooking?.id ?? ""}
+                simulationMode={stripeIntent.mode === "simulation"}
+              />
+            ) : (
+              !stripeError && (
+                <div className="rounded-md border border-card-border bg-background/50 p-4 text-xs text-muted-foreground">
+                  Loading secure card form…
                 </div>
-              )}
-              {stripeIntent && stripeIntent.clientSecret ? (
-                <StripePaymentBlock
-                  clientSecret={stripeIntent.clientSecret}
-                  publishableKey={stripeIntent.publishableKey ?? stripeConfig?.publishableKey ?? null}
-                  customerTotal={stripeIntent.customerTotal ?? heldBreakdown?.total ?? 0}
-                  cardFeeAmount={stripeIntent.cardFeeAmount ?? heldBreakdown?.cardFee ?? 0}
-                  bookingId={heldBooking.id}
-                  simulationMode={stripeIntent.mode === "simulation"}
-                />
-              ) : (
-                !stripeError && (
-                  <div className="rounded-md border border-card-border bg-background/50 p-4 text-xs text-muted-foreground">
-                    Loading secure card form…
-                  </div>
-                )
-              )}
-            </div>
-          ) : heldBooking?.requiresApproval ? (
-            <div className="mt-3 rounded-md border border-amber-500/40 bg-amber-500/10 p-4">
-              <div className="text-eyebrow text-amber-800 dark:text-amber-200 mb-2">
-                No payment yet
-              </div>
-              <p className="text-xs leading-relaxed text-amber-900 dark:text-amber-100">
-                Don't send anything yet. If we can host this time we'll email you
-                payment details, and your booking is confirmed once payment lands.
-                We're holding the slot while we review.
-              </p>
-            </div>
-          ) : (
-            <div className="mt-3 rounded-md border border-primary/30 bg-primary/5 p-4">
-              <div className="text-eyebrow text-primary mb-2">Zelle payment</div>
-              <div className="flex items-center justify-between gap-3">
-                <code className="font-mono text-sm break-all" data-testid="text-zelle-recipient">
-                  {ZELLE_RECIPIENT}
-                </code>
-                <Button size="sm" variant="outline" onClick={copyZelle} data-testid="button-copy-zelle">
-                  {copied ? <Check className="w-3.5 h-3.5 mr-1" /> : <Copy className="w-3.5 h-3.5 mr-1" />}
-                  {copied ? "Copied" : "Copy"}
-                </Button>
-              </div>
-              <p className="mt-2 text-xs text-muted-foreground leading-relaxed">
-                Open your bank's Zelle, send the total above to this address, and include your name in
-                the memo.
-              </p>
-            </div>
-          )}
+              )
+            )}
+          </div>
 
           <CancellationPolicyNotice compact />
-
-          {/* Hold timer — only for Zelle. Card payments are instant so a
-              countdown would be misleading. */}
-          {heldBooking?.paymentMethod !== "card" &&
-            !heldBooking?.requiresApproval &&
-            heldBooking?.holdExpiresAt && (
-            <div className="mt-2 flex items-center justify-between text-xs px-1">
-              <span className="text-muted-foreground">Hold expires in</span>
-              <span className="font-mono tabular-nums" data-testid="text-hold-timer">
-                {String(mm).padStart(2, "0")}:{String(ss).padStart(2, "0")}
-              </span>
-            </div>
-          )}
 
           <DialogFooter className="mt-3">
             <Button variant="outline" onClick={() => setConfirmOpen(false)} data-testid="button-close-confirm">
@@ -1625,81 +1532,6 @@ function ConfirmRow({ label, value }: { label: string; value: React.ReactNode })
     <div className="px-3.5 py-2.5 flex items-center justify-between gap-4">
       <span className="text-eyebrow">{label}</span>
       <span className="text-sm font-medium text-right">{value}</span>
-    </div>
-  );
-}
-
-function PaymentMethodPicker({
-  value,
-  onChange,
-  subtotal,
-  cardFee,
-  disabled,
-}: {
-  value: PaymentMethod;
-  onChange: (next: PaymentMethod) => void;
-  subtotal: number;
-  cardFee: number;
-  disabled?: boolean;
-}) {
-  return (
-    <div
-      className="rounded-md border border-card-border bg-background/45 p-3"
-      data-testid="payment-method-picker"
-    >
-      <div className="text-eyebrow text-primary mb-2">Payment method</div>
-      <div className="grid grid-cols-2 gap-2">
-        <button
-          type="button"
-          onClick={() => onChange("zelle")}
-          disabled={disabled}
-          className={cn(
-            "rounded-md border p-2.5 text-left transition-colors",
-            value === "zelle"
-              ? "border-primary bg-primary/5"
-              : "border-card-border bg-background/40 hover:border-primary/40",
-            disabled && "opacity-60 cursor-not-allowed"
-          )}
-          data-testid="payment-method-zelle"
-        >
-          <div className="flex items-center gap-1.5 text-xs font-medium">
-            <Banknote className="w-3.5 h-3.5 text-primary" />
-            Zelle
-          </div>
-          <div className="mt-0.5 text-[10px] text-muted-foreground leading-tight">
-            No fee · pay after holding
-          </div>
-        </button>
-        <button
-          type="button"
-          onClick={() => onChange("card")}
-          disabled={disabled}
-          className={cn(
-            "rounded-md border p-2.5 text-left transition-colors",
-            value === "card"
-              ? "border-primary bg-primary/5"
-              : "border-card-border bg-background/40 hover:border-primary/40",
-            disabled && "opacity-60 cursor-not-allowed"
-          )}
-          data-testid="payment-method-card"
-        >
-          <div className="flex items-center gap-1.5 text-xs font-medium">
-            <CreditCard className="w-3.5 h-3.5 text-primary" />
-            Credit card
-          </div>
-          <div className="mt-0.5 text-[10px] text-muted-foreground leading-tight">
-            {subtotal > 0
-              ? `+${fmtMoney(cardFee)} processing fee`
-              : "Adds 2.9% + $0.30 fee"}
-          </div>
-        </button>
-      </div>
-      {value === "card" && subtotal > 0 && (
-        <p className="mt-2 text-[10px] text-muted-foreground leading-relaxed">
-          The card processing fee passes through Stripe's exact cost so Studio
-          Clyx receives the full booking total. Choose Zelle to avoid it.
-        </p>
-      )}
     </div>
   );
 }

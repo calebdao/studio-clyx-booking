@@ -8,7 +8,7 @@ import {
 } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { apiRequest, queryClient } from "./queryClient";
-import { AddOnCatalogItem, Booking, PaymentMethod, SpaceId } from "./booking-data";
+import { AddOnCatalogItem, Booking, SpaceId } from "./booking-data";
 
 // ----- Booking data context (server-backed) -----
 
@@ -52,7 +52,10 @@ export type CreateHoldClientInput = {
   activityNote: string;
   alcohol: boolean;
   addons: { addOnId: string; quantity: number }[];
-  paymentMethod: PaymentMethod;
+  // Card is the only method new bookings can be created with — the server
+  // rejects anything else at the schema level. PaymentMethod (the broader
+  // "zelle" | "card" union) still exists for DISPLAYING historical bookings.
+  paymentMethod: "card";
   promoCode?: string;
 };
 

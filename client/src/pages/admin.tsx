@@ -228,8 +228,7 @@ function AdminConsole() {
       await approveRequestAsync(id);
       toast({
         title: "Request approved",
-        description:
-          "Card requests are charged now; Zelle guests have been emailed payment details.",
+        description: "The guest's card has been charged.",
       });
     } catch (err) {
       // Most likely cause is a lapsed card authorisation (~7 days), so show the
@@ -363,7 +362,7 @@ function AdminConsole() {
           {pending.length === 0 ? (
             <EmptyState
               title="No pending holds"
-              detail="When a guest reserves, you'll see them here until their Zelle payment lands."
+              detail="Out-of-hours requests land here awaiting your approval. Standard-hours bookings confirm themselves by card and won't appear."
             />
           ) : (
             pending.map((b) => (

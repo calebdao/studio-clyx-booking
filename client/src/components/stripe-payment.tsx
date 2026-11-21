@@ -184,8 +184,7 @@ function InnerForm({
       </div>
       <p className="text-xs text-muted-foreground leading-relaxed mb-3">
         You'll be charged <strong>${customerTotal.toFixed(2)}</strong> (includes{" "}
-        <strong>${cardFeeAmount.toFixed(2)}</strong> card processing fee). To
-        avoid the fee, pick Zelle instead.
+        <strong>${cardFeeAmount.toFixed(2)}</strong> card processing fee).
       </p>
       <PaymentElement />
       {errorMessage && (

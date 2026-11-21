@@ -475,7 +475,13 @@ export const createHoldSchema = z.object({
       })
     )
     .default([]),
-  paymentMethod: z.enum(["zelle", "card"]).default("zelle"),
+  // Card is the only method accepted for NEW bookings — Zelle required manual
+  // payment-matching by the operator (missed holds overnight, confusing
+  // concurrent holds) that card's webhook-driven confirm avoids entirely.
+  // Enforced here, not just in the UI, so the public API can't be used to
+  // create a new Zelle booking either. bookingDtoSchema above still accepts
+  // "zelle" — historical bookings paid that way must keep displaying/working.
+  paymentMethod: z.literal("card").default("card"),
   promoCode: z.string().trim().optional(),
 });
 export type CreateHoldInput = z.infer<typeof createHoldSchema>;

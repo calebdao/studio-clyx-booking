@@ -609,129 +609,105 @@ export async function registerRoutes(
         return await handleApprovalRequest(input, res);
       }
 
-      // Card path: do NOT create a booking row or a Google hold. Just create
-      // a Stripe PaymentIntent with all the booking details in metadata. The
-      // booking is materialized in the DB only when the webhook reports
+      // Do NOT create a booking row or a Google hold. Just create a Stripe
+      // PaymentIntent with all the booking details in metadata. The booking is
+      // materialized in the DB only when the webhook reports
       // `payment_intent.succeeded`. This eliminates the "I clicked Book now
-      // then changed my mind and now my own slot is locked" UX problem.
-      if (input.paymentMethod === "card") {
-        // Still run a conflict check so we don't take a customer's money for
-        // an obviously-unavailable slot. Races between this check and the
-        // webhook are caught by `createConfirmedBookingFromDraft` (it re-runs
-        // the conflict check and auto-refunds if needed).
-        const conflictPreview = await previewBookingConflict(
-          input.spaceId,
-          input.start,
-          input.end,
-          input.guest.email
-        );
-        if (conflictPreview) {
-          throw httpError(409, conflictPreview);
-        }
+      // then changed my mind and now my own slot is locked" UX problem — and,
+      // since card is now the only method, this is the path every new
+      // standard-hours booking takes. There is no more Zelle hold-and-wait
+      // branch here: createHoldSchema rejects any paymentMethod other than
+      // "card" before this handler ever runs.
 
-        // Resolve addons & compute the base total server-side so the customer
-        // sees authoritative numbers in the Stripe Element.
-        const resolvedAddons = await resolveAddonsForBooking(input.addons);
-        const baseTotal = await computePreviewBaseTotal({
-          activityId: input.activityId,
-          start: input.start,
-          end: input.end,
-          guestCount: input.guestCount,
-          alcohol: input.alcohol,
-          addons: resolvedAddons,
-          promoCode: input.promoCode ?? null,
-          guestEmail: input.guest.email,
+      // Still run a conflict check so we don't take a customer's money for an
+      // obviously-unavailable slot. Races between this check and the webhook
+      // are caught by `createConfirmedBookingFromDraft` (it re-runs the
+      // conflict check and auto-refunds if needed).
+      const conflictPreview = await previewBookingConflict(
+        input.spaceId,
+        input.start,
+        input.end,
+        input.guest.email
+      );
+      if (conflictPreview) {
+        throw httpError(409, conflictPreview);
+      }
+
+      // Resolve addons & compute the base total server-side so the customer
+      // sees authoritative numbers in the Stripe Element.
+      const resolvedAddons = await resolveAddonsForBooking(input.addons);
+      const baseTotal = await computePreviewBaseTotal({
+        activityId: input.activityId,
+        start: input.start,
+        end: input.end,
+        guestCount: input.guestCount,
+        alcohol: input.alcohol,
+        addons: resolvedAddons,
+        promoCode: input.promoCode ?? null,
+        guestEmail: input.guest.email,
+      });
+      const piResult = await createDraftPaymentIntent({
+        spaceId: input.spaceId,
+        activityId: input.activityId,
+        start: input.start,
+        end: input.end,
+        guest: {
+          firstName: input.guest.firstName,
+          lastName: input.guest.lastName,
+          email: input.guest.email,
+          phone: input.guest.phone,
+        },
+        guestCount: input.guestCount,
+        activityNote: input.activityNote,
+        alcohol: input.alcohol,
+        addons: resolvedAddons,
+        baseTotal,
+        promoCode: input.promoCode ?? null,
+      });
+      if (!piResult.ok) {
+        return res.status(502).json({
+          ok: false,
+          error: piResult.error ?? "Stripe error",
         });
-        const piResult = await createDraftPaymentIntent({
-          spaceId: input.spaceId,
-          activityId: input.activityId,
-          start: input.start,
-          end: input.end,
-          guest: {
-            firstName: input.guest.firstName,
-            lastName: input.guest.lastName,
-            email: input.guest.email,
-            phone: input.guest.phone,
-          },
-          guestCount: input.guestCount,
-          activityNote: input.activityNote,
-          alcohol: input.alcohol,
-          addons: resolvedAddons,
-          baseTotal,
-          promoCode: input.promoCode ?? null,
-        });
-        if (!piResult.ok) {
-          return res.status(502).json({
-            ok: false,
-            error: piResult.error ?? "Stripe error",
-          });
-        }
-        // Synthetic booking-shaped object for client display only — NOT in DB.
-        const preview = {
-          id: piResult.paymentIntentId ?? `pi_pending_${Date.now()}`,
-          spaceId: input.spaceId,
-          activityId: input.activityId,
-          start: input.start,
-          end: input.end,
-          status: "pending" as const,
-          guest: {
-            firstName: input.guest.firstName,
-            lastName: input.guest.lastName,
-            email: input.guest.email,
-            phone: input.guest.phone,
-          },
-          guestCount: input.guestCount,
-          activityNote: input.activityNote,
-          alcohol: input.alcohol,
-          addons: resolvedAddons,
-          // No holdExpiresAt / holdActive — the dialog hides the timer entirely
-          // for card customers so they don't see a misleading countdown.
-          paymentMethod: "card" as const,
-          promoCode: input.promoCode || undefined,
+      }
+      // Synthetic booking-shaped object for client display only — NOT in DB.
+      const preview = {
+        id: piResult.paymentIntentId ?? `pi_pending_${Date.now()}`,
+        spaceId: input.spaceId,
+        activityId: input.activityId,
+        start: input.start,
+        end: input.end,
+        status: "pending" as const,
+        guest: {
+          firstName: input.guest.firstName,
+          lastName: input.guest.lastName,
+          email: input.guest.email,
+          phone: input.guest.phone,
+        },
+        guestCount: input.guestCount,
+        activityNote: input.activityNote,
+        alcohol: input.alcohol,
+        addons: resolvedAddons,
+        // No holdExpiresAt / holdActive — the dialog hides the timer entirely
+        // for card customers so they don't see a misleading countdown.
+        paymentMethod: "card" as const,
+        promoCode: input.promoCode || undefined,
+        cardFeeAmount: piResult.cardFeeAmount,
+        createdAt: Date.now(),
+        source: "internal" as const,
+      };
+      return res.status(201).json({
+        ...preview,
+        _stripe: {
+          clientSecret: piResult.clientSecret,
+          publishableKey: piResult.publishableKey,
+          paymentIntentId: piResult.paymentIntentId,
+          mode: piResult.mode,
+          baseTotal: piResult.baseTotal,
           cardFeeAmount: piResult.cardFeeAmount,
-          createdAt: Date.now(),
-          source: "internal" as const,
-        };
-        return res.status(201).json({
-          ...preview,
-          _stripe: {
-            clientSecret: piResult.clientSecret,
-            publishableKey: piResult.publishableKey,
-            paymentIntentId: piResult.paymentIntentId,
-            mode: piResult.mode,
-            baseTotal: piResult.baseTotal,
-            cardFeeAmount: piResult.cardFeeAmount,
-            customerTotal: piResult.customerTotal,
-          },
-        });
-      }
-
-      // Zelle path — unchanged behavior. Create the booking, hold the slot,
-      // push the Google Calendar event, fire the owner alert.
-      const booking = await storage.createHold(input);
-      invalidateMergedBookings();
-
-      try {
-        const cal = await pushHoldToCalendar(booking);
-        if (cal.ok && cal.mode === "live" && "eventId" in cal && "calendarId" in cal) {
-          await storage.setGoogleEvent(
-            booking.id,
-            cal.eventId as string,
-            cal.calendarId as string
-          );
-          booking.googleEventId = cal.eventId as string;
-          booking.googleCalendarId = cal.calendarId as string;
-        }
-      } catch (calErr) {
-        console.error("hold calendar push error", calErr);
-      }
-
-      try {
-        await sendOwnerBookingAlert(booking);
-      } catch (alertError) {
-        console.error("owner booking alert error", alertError);
-      }
-      res.status(201).json(booking);
+          customerTotal: piResult.customerTotal,
+        },
+      });
     } catch (e) {
       if (e instanceof ZodError) {
         return next(httpError(400, fromZodError(e).toString()));
@@ -898,10 +874,8 @@ export async function registerRoutes(
 
   // An out-of-hours booking request. Creates the booking row (pending,
   // requiresApproval, 24h hold) and puts a tentative hold on the calendar so the
-  // slot can't be sold twice, then notifies. No money is taken either way:
-  //   - card  → authorise only; captured if the operator accepts, released if not
-  //   - zelle → payment instructions are withheld until the operator accepts,
-  //             because un-Zelling a declined request has to be done by hand
+  // slot can't be sold twice, then notifies. No money is taken: the card is
+  // authorised only, captured if the operator accepts, released if not.
   async function handleApprovalRequest(
     input: CreateHoldInput,
     res: Response
@@ -917,56 +891,47 @@ export async function registerRoutes(
     const booking = await storage.createHold(input);
     invalidateMergedBookings();
 
-    let stripeInfo: {
-      clientSecret?: string;
-      publishableKey?: string;
-      paymentIntentId?: string;
-      mode: "live" | "simulation";
-      baseTotal: number;
-      cardFeeAmount: number;
-      customerTotal: number;
-    } | null = null;
-    if (input.paymentMethod === "card") {
-      const resolvedAddons = await resolveAddonsForBooking(input.addons);
-      const baseTotal = await computePreviewBaseTotal({
-        activityId: input.activityId,
-        start: input.start,
-        end: input.end,
-        guestCount: input.guestCount,
-        alcohol: input.alcohol,
-        addons: resolvedAddons,
-        promoCode: input.promoCode ?? null,
-        guestEmail: input.guest.email,
-      });
-      const pi = await createRequestPaymentIntent({
-        bookingId: booking.id,
-        spaceId: input.spaceId,
-        activityId: input.activityId,
-        guestEmail: input.guest.email,
-        baseTotal,
-      });
-      if (!pi.ok) {
-        // Don't leave a request the guest can't pay for: drop it so the slot
-        // frees up immediately and they can try again.
-        await storage.rejectBooking(booking.id);
-        invalidateMergedBookings();
-        return res
-          .status(502)
-          .json({ ok: false, error: pi.error ?? "Stripe error" });
-      }
-      if (pi.paymentIntentId) {
-        await storage.setStripePaymentIntent(booking.id, pi.paymentIntentId);
-      }
-      stripeInfo = {
-        clientSecret: pi.clientSecret,
-        publishableKey: pi.publishableKey,
-        paymentIntentId: pi.paymentIntentId,
-        mode: pi.mode,
-        baseTotal: pi.baseTotal,
-        cardFeeAmount: pi.cardFeeAmount,
-        customerTotal: pi.customerTotal,
-      };
+    // Card is the only method now, so this always runs (no more zelle branch
+    // that skipped straight to the calendar hold without a Stripe step).
+    const resolvedAddons = await resolveAddonsForBooking(input.addons);
+    const baseTotal = await computePreviewBaseTotal({
+      activityId: input.activityId,
+      start: input.start,
+      end: input.end,
+      guestCount: input.guestCount,
+      alcohol: input.alcohol,
+      addons: resolvedAddons,
+      promoCode: input.promoCode ?? null,
+      guestEmail: input.guest.email,
+    });
+    const pi = await createRequestPaymentIntent({
+      bookingId: booking.id,
+      spaceId: input.spaceId,
+      activityId: input.activityId,
+      guestEmail: input.guest.email,
+      baseTotal,
+    });
+    if (!pi.ok) {
+      // Don't leave a request the guest can't pay for: drop it so the slot
+      // frees up immediately and they can try again.
+      await storage.rejectBooking(booking.id);
+      invalidateMergedBookings();
+      return res
+        .status(502)
+        .json({ ok: false, error: pi.error ?? "Stripe error" });
     }
+    if (pi.paymentIntentId) {
+      await storage.setStripePaymentIntent(booking.id, pi.paymentIntentId);
+    }
+    const stripeInfo = {
+      clientSecret: pi.clientSecret,
+      publishableKey: pi.publishableKey,
+      paymentIntentId: pi.paymentIntentId,
+      mode: pi.mode,
+      baseTotal: pi.baseTotal,
+      cardFeeAmount: pi.cardFeeAmount,
+      customerTotal: pi.customerTotal,
+    };
 
     try {
       const cal = await pushHoldToCalendar(booking);
@@ -993,9 +958,7 @@ export async function registerRoutes(
     }
 
     const fresh = (await storage.getBooking(booking.id)) ?? booking;
-    return res
-      .status(201)
-      .json(stripeInfo ? { ...fresh, _stripe: stripeInfo } : fresh);
+    return res.status(201).json({ ...fresh, _stripe: stripeInfo });
   }
 
   async function runConfirmChain(bookingId: string) {

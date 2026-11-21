@@ -735,10 +735,12 @@ export class DatabaseStorage implements IStorage {
       }
     }
 
-    // Compute card surcharge (server is authoritative). When the customer
-    // chose Zelle this stays 0; when they chose card we gross up so Stripe's
-    // fee is fully absorbed by the customer and the merchant nets the base.
-    const paymentMethod = (input.paymentMethod ?? "zelle") as "zelle" | "card";
+    // Compute card surcharge (server is authoritative) — we gross up so
+    // Stripe's fee is fully absorbed by the customer and the merchant nets the
+    // base. createHoldSchema guarantees "card" here; this function is reused
+    // by the out-of-hours request path (handleApprovalRequest), which goes
+    // through the same schema.
+    const paymentMethod = input.paymentMethod;
     // Resolves the promo (date/activity/hours AND single-use redemption) and
     // the total in one call — only store the code when it actually applied.
     const { total: baseTotal, promo } = computeServerBaseTotal({

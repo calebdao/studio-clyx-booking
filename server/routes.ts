@@ -1070,6 +1070,21 @@ export async function registerRoutes(
   app.post("/api/bookings/:id/release", requireAdmin, async (req, res, next) => {
     try {
       const existing = await storage.getBooking(String(req.params.id));
+      // Same reasoning as /decline: release() deletes the row next, taking
+      // stripePaymentIntentId with it. Any card authorisation not cancelled
+      // first is orphaned — not charged, but left sitting on the guest's card
+      // until Stripe lets it lapse on its own (~7 days), with no record left
+      // in this system to go find and cancel it later.
+      if (existing?.paymentMethod === "card" && existing?.stripePaymentIntentId) {
+        const cancelled = await cancelPaymentIntent(
+          existing.stripePaymentIntentId
+        );
+        if (!cancelled.ok) {
+          console.error(
+            `[release] could not cancel authorisation for ${existing.id}: ${cancelled.error}`
+          );
+        }
+      }
       if (existing?.googleEventId && existing?.googleCalendarId) {
         try {
           await removeCalendarEvent(existing);

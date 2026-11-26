@@ -11,8 +11,6 @@ import {
 import {
   ACTIVITIES,
   ACTIVITY_NOTE_MAX,
-  requiresApprovalForWindow,
-  STANDARD_HOURS_LABEL,
   ACTIVITY_NOTE_MIN,
   ActivityId,
   AddOnCatalogItem,
@@ -227,17 +225,6 @@ export default function BookPage() {
       .join(" · ")
       .toLowerCase();
   }, [addOnCatalog]);
-
-  const isRequest = useMemo(
-    () =>
-      isComplete && selection
-        ? requiresApprovalForWindow(
-            selection.start.toISOString(),
-            selection.end.toISOString()
-          )
-        : false,
-    [isComplete, selection]
-  );
 
   const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
   // Phone is now required: need at least 7 digits (ignores spaces/dashes/parens).
@@ -1115,18 +1102,6 @@ export default function BookPage() {
                 </span>
               </label>
 
-              {isRequest && (
-                <div
-                  className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
-                  data-testid="notice-approval-request"
-                >
-                  <span className="font-semibold">This time needs our approval.</span>{" "}
-                  Standard hours are {STANDARD_HOURS_LABEL}. We'll hold this slot and
-                  reply as soon as we can — your card is authorised but not
-                  charged until we accept.
-                </div>
-              )}
-
               <Button
                 size="lg"
                 className="w-full text-sm"
@@ -1137,13 +1112,7 @@ export default function BookPage() {
                 disabled={createHoldPending}
                 data-testid="button-book-now"
               >
-                {createHoldPending
-                  ? isRequest
-                    ? "Sending request…"
-                    : "Placing hold…"
-                  : isRequest
-                  ? "Request this time"
-                  : "Book now"}
+                {createHoldPending ? "Placing hold…" : "Book now"}
                 <ArrowRight className="w-4 h-4 ml-1.5" />
               </Button>
               {attemptedBook && missingRequired.length > 0 && (
@@ -1313,32 +1282,14 @@ export default function BookPage() {
       <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
         <DialogContent className="sm:max-w-md max-h-[90vh] overflow-y-auto" data-testid="dialog-confirm">
           <DialogHeader>
-            <div className="text-eyebrow text-primary mb-1.5">
-              {heldBooking?.requiresApproval
-                ? "Awaiting our approval"
-                : "One step left"}
-            </div>
+            <div className="text-eyebrow text-primary mb-1.5">One step left</div>
             <DialogTitle className="tracking-tight">
-              {heldBooking?.requiresApproval
-                ? "Authorise your card to submit this request"
-                : "Pay by card to confirm your booking"}
+              Pay by card to confirm your booking
             </DialogTitle>
             <DialogDescription className="leading-relaxed pt-1">
-              {heldBooking?.requiresApproval ? (
-                <>
-                  This time is outside our standard hours ({STANDARD_HOURS_LABEL}),
-                  so we review it by hand. Enter your card to submit the request —
-                  it's <strong>authorised, not charged</strong>. We only take
-                  payment if we accept, and if we can't host it the authorisation
-                  is released.
-                </>
-              ) : (
-                <>
-                  Enter your card details below. Your booking is confirmed the
-                  moment the payment clears, and you'll receive a confirmation
-                  email right after.
-                </>
-              )}
+              Enter your card details below. Your booking is confirmed the
+              moment the payment clears, and you'll receive a confirmation
+              email right after.
             </DialogDescription>
           </DialogHeader>
 

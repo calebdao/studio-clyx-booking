@@ -27,8 +27,6 @@ import {
   sendEntryInstructionsEmail,
   SPACE_LABELS,
   computeBookingPricing,
-  sendOwnerBookingRequestAlert,
-  sendRequestReceivedEmail,
   sendRequestApprovedEmail,
   sendRequestDeclinedEmail,
   sendOwnerBookingAlert,
@@ -45,10 +43,6 @@ import {
 import { planCalendarMerge, type SpaceEvents } from "./calendar-merge";
 import { bookingBlocksAvailability } from "@shared/availability";
 import type { CreateHoldInput } from "@shared/schema";
-import {
-  requiresApprovalForWindow,
-  STANDARD_HOURS_LABEL,
-} from "@shared/business-hours";
 import { applyBookingBuffers, removeBookingBuffers } from "./booking-buffers";
 import { startAddonReminderScheduler } from "./addon-reminders";
 import {
@@ -60,7 +54,6 @@ import {
   refundPaymentIntent,
   capturePaymentIntent,
   cancelPaymentIntent,
-  createRequestPaymentIntent,
   stripeStatus,
 } from "./stripe";
 import { sendSlotTakenRefundEmail, sendOwnerCardBookingFailedAlert } from "./integrations";
@@ -602,22 +595,17 @@ export async function registerRoutes(
       validateBookingRules(start, end);
       await storage.expireHolds(Date.now());
 
-      // Out-of-hours sessions are REQUESTS: the slot is held but nothing
-      // confirms and no money moves until an operator accepts. Decided here,
-      // server-side, from the times alone — the client can't opt out of it.
-      if (requiresApprovalForWindow(input.start, input.end)) {
-        return await handleApprovalRequest(input, res);
-      }
-
+      // Every booking instant-books by card, any hour — there is no more
+      // out-of-hours approval gate (removed; guests no longer wait on an
+      // operator decision regardless of what time they book) and no more
+      // Zelle hold-and-wait branch (createHoldSchema rejects any
+      // paymentMethod other than "card" before this handler ever runs).
+      //
       // Do NOT create a booking row or a Google hold. Just create a Stripe
       // PaymentIntent with all the booking details in metadata. The booking is
       // materialized in the DB only when the webhook reports
       // `payment_intent.succeeded`. This eliminates the "I clicked Book now
-      // then changed my mind and now my own slot is locked" UX problem — and,
-      // since card is now the only method, this is the path every new
-      // standard-hours booking takes. There is no more Zelle hold-and-wait
-      // branch here: createHoldSchema rejects any paymentMethod other than
-      // "card" before this handler ever runs.
+      // then changed my mind and now my own slot is locked" UX problem.
 
       // Still run a conflict check so we don't take a customer's money for an
       // obviously-unavailable slot. Races between this check and the webhook
@@ -870,95 +858,6 @@ export async function registerRoutes(
       );
     }
     if (released > 0) invalidateMergedBookings();
-  }
-
-  // An out-of-hours booking request. Creates the booking row (pending,
-  // requiresApproval, 24h hold) and puts a tentative hold on the calendar so the
-  // slot can't be sold twice, then notifies. No money is taken: the card is
-  // authorised only, captured if the operator accepts, released if not.
-  async function handleApprovalRequest(
-    input: CreateHoldInput,
-    res: Response
-  ): Promise<Response> {
-    const conflict = await previewBookingConflict(
-      input.spaceId,
-      input.start,
-      input.end,
-      input.guest.email
-    );
-    if (conflict) throw httpError(409, conflict);
-
-    const booking = await storage.createHold(input);
-    invalidateMergedBookings();
-
-    // Card is the only method now, so this always runs (no more zelle branch
-    // that skipped straight to the calendar hold without a Stripe step).
-    const resolvedAddons = await resolveAddonsForBooking(input.addons);
-    const baseTotal = await computePreviewBaseTotal({
-      activityId: input.activityId,
-      start: input.start,
-      end: input.end,
-      guestCount: input.guestCount,
-      alcohol: input.alcohol,
-      addons: resolvedAddons,
-      promoCode: input.promoCode ?? null,
-      guestEmail: input.guest.email,
-    });
-    const pi = await createRequestPaymentIntent({
-      bookingId: booking.id,
-      spaceId: input.spaceId,
-      activityId: input.activityId,
-      guestEmail: input.guest.email,
-      baseTotal,
-    });
-    if (!pi.ok) {
-      // Don't leave a request the guest can't pay for: drop it so the slot
-      // frees up immediately and they can try again.
-      await storage.rejectBooking(booking.id);
-      invalidateMergedBookings();
-      return res
-        .status(502)
-        .json({ ok: false, error: pi.error ?? "Stripe error" });
-    }
-    if (pi.paymentIntentId) {
-      await storage.setStripePaymentIntent(booking.id, pi.paymentIntentId);
-    }
-    const stripeInfo = {
-      clientSecret: pi.clientSecret,
-      publishableKey: pi.publishableKey,
-      paymentIntentId: pi.paymentIntentId,
-      mode: pi.mode,
-      baseTotal: pi.baseTotal,
-      cardFeeAmount: pi.cardFeeAmount,
-      customerTotal: pi.customerTotal,
-    };
-
-    try {
-      const cal = await pushHoldToCalendar(booking);
-      if (cal.ok && cal.mode === "live" && "eventId" in cal && "calendarId" in cal) {
-        await storage.setGoogleEvent(
-          booking.id,
-          cal.eventId as string,
-          cal.calendarId as string
-        );
-      }
-    } catch (e) {
-      console.error(`[request] calendar hold failed for ${booking.id}:`, e);
-    }
-
-    try {
-      await sendOwnerBookingRequestAlert(booking);
-    } catch (e) {
-      console.error(`[request] owner alert failed for ${booking.id}:`, e);
-    }
-    try {
-      await sendRequestReceivedEmail(booking);
-    } catch (e) {
-      console.error(`[request] guest ack failed for ${booking.id}:`, e);
-    }
-
-    const fresh = (await storage.getBooking(booking.id)) ?? booking;
-    return res.status(201).json({ ...fresh, _stripe: stripeInfo });
   }
 
   async function runConfirmChain(bookingId: string) {

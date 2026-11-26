@@ -48,10 +48,6 @@ import {
 import { bookingBlocksAvailability } from "@shared/availability";
 import { applyPromoWithRedemption } from "./promo-redemption";
 import type { PromoResult } from "@shared/schema";
-import {
-  requiresApprovalForWindow,
-  REQUEST_HOLD_DURATION_MINUTES,
-} from "@shared/business-hours";
 
 // SQLite database file location.
 //
@@ -759,9 +755,6 @@ export class DatabaseStorage implements IStorage {
 
     const id = `bkg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const now = Date.now();
-    // Derived server-side, never taken from the client: a booking outside
-    // standard hours can't confirm itself regardless of what was posted.
-    const requiresApproval = requiresApprovalForWindow(input.start, input.end);
     const row: BookingRow = {
       id,
       spaceId: input.spaceId,
@@ -777,19 +770,13 @@ export class DatabaseStorage implements IStorage {
       activityNote: input.activityNote,
       alcohol: input.alcohol ?? false,
       addons: JSON.stringify(resolvedAddons),
-      // A request may sit until the operator is awake, so it holds its slot far
-      // longer than a payment hold — otherwise the hold lapses, the slot
-      // reopens, and the same time could be sold twice while the request is
-      // still waiting for a decision.
-      holdExpiresAt:
-        now +
-        (requiresApproval
-          ? REQUEST_HOLD_DURATION_MINUTES
-          : HOLD_DURATION_MINUTES) *
-          60 *
-          1000,
+      holdExpiresAt: now + HOLD_DURATION_MINUTES * 60 * 1000,
       holdActive: true,
-      requiresApproval,
+      // The out-of-hours approval-request feature was removed — every new
+      // booking instant-books, so this is never true for a row created here.
+      // The column stays (and stays nullable) so the one request made before
+      // the removal still displays and resolves correctly in admin.
+      requiresApproval: false,
       approvedAt: null,
       cardAuthorizedAt: null,
       reminderSentAt: null,

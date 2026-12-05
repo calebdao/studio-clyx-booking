@@ -98,10 +98,20 @@ export default function BookPage() {
   // selected add-ons keyed by catalog id → quantity
   const [addonQty, setAddonQty] = useState<Record<string, number>>({});
   const [addonCategory, setAddonCategory] = useState<string>("all");
-  // The catalog runs to ~74 image cards. Left open it stacks thousands of
-  // pixels of equipment between a phone guest and the Book now button, which
-  // most guests don't want at all — so it starts collapsed behind one tap.
-  const [addonsOpen, setAddonsOpen] = useState(false);
+  // The catalog runs to ~74 image cards. Left open on a phone it stacks
+  // thousands of pixels of equipment between the guest and the Book now
+  // button, which most guests don't want at all — so it starts collapsed
+  // behind one tap on mobile. Desktop has room (the 360px summary rail plus
+  // a wide content column), so it starts open there — no extra click to see
+  // what's on offer. Read once at mount via matchMedia, matching the `sm:`
+  // breakpoint (640px) used for the two-column grid below; a lazy initial
+  // state rather than a resize listener, so an open panel doesn't suddenly
+  // collapse under someone's hands if they rotate or resize mid-booking.
+  const [addonsOpen, setAddonsOpen] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      window.matchMedia("(min-width: 640px)").matches
+  );
   // Add-on whose full details are shown in a popup (null = closed).
   const [addonDetails, setAddonDetails] = useState<AddOnCatalogItem | null>(null);
   // Card is the only payment method offered now; nothing left to toggle.
@@ -739,7 +749,14 @@ export default function BookPage() {
                   type="button"
                   onClick={() => setAddonsOpen(true)}
                   data-testid="button-addons-open"
-                  className="w-full flex items-center justify-between gap-3 rounded-md border border-card-border bg-card px-3.5 py-3 text-left transition hover-elevate active-elevate-2"
+                  // On mobile this is the *only* way into the catalog, so it
+                  // needs to read as "tap me" at a glance rather than as an
+                  // inert info card — primary-tinted border/background and a
+                  // chevron riding in its own circle. On desktop it's rarely
+                  // seen at all (the panel starts open there), so it steps
+                  // back down to the same quiet neutral styling as the rest
+                  // of the form once there's room (sm:).
+                  className="w-full flex items-center justify-between gap-3 rounded-md border border-primary/30 bg-primary/5 px-3.5 py-3 text-left transition hover-elevate active-elevate-2 sm:border-card-border sm:bg-card"
                 >
                   <div className="min-w-0">
                     <div className="text-sm font-medium tracking-tight">
@@ -751,9 +768,12 @@ export default function BookPage() {
                       {addOnCatalog.length} item
                       {addOnCatalog.length === 1 ? "" : "s"}
                       {addonCategoryHint ? ` · ${addonCategoryHint}` : ""}
+                      <span className="sm:hidden"> · tap to browse</span>
                     </div>
                   </div>
-                  <ChevronDown className="w-4 h-4 shrink-0 text-muted-foreground" />
+                  <span className="shrink-0 flex items-center justify-center w-7 h-7 rounded-full bg-primary/15 sm:bg-transparent sm:w-auto sm:h-auto">
+                    <ChevronDown className="w-4 h-4 text-primary sm:text-muted-foreground" />
+                  </span>
                 </button>
               </div>
             ) : (

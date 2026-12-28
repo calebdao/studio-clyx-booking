@@ -30,7 +30,11 @@ import {
   CANCELLATION_POLICY_ACKNOWLEDGEMENT,
   CANCELLATION_POLICY_ITEMS,
   CANCELLATION_POLICY_TITLE,
+  STAY_CANCELLATION_POLICY_TITLE,
+  STAY_CANCELLATION_POLICY_ITEMS,
+  STAY_CANCELLATION_POLICY_ACKNOWLEDGEMENT,
 } from "@shared/cancellation-policy";
+import { nightsFromWindow } from "@shared/stay-booking";
 
 export { SPACE_CALENDAR_ENV };
 
@@ -194,6 +198,10 @@ const ACTIVITY_LABELS: Record<BookingDto["activityId"], { name: string; rate: nu
   production: { name: "Production", rate: 60 },
   meeting: { name: "Meeting", rate: 80 },
   event: { name: "Event", rate: 80 },
+  // rate is unused for stays — computeBookingPricing (the hourly function
+  // this feeds) must never be called on a stay booking. Stay pricing has its
+  // own path entirely: computeStayBookingPricing, below.
+  stay: { name: "Monthly Stay", rate: 0 },
 };
 
 const ZELLE_RECIPIENT = "calebdao@gmail.com";
@@ -1564,6 +1572,385 @@ export async function sendOwnerBookingRequestAlert(booking: BookingDto) {
     text,
     html,
     label: "out-of-hours request alert",
+    bookingId: booking.id,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Lincoln Apartment monthly stays. A separate email family rather than
+// reusing the out-of-hours-request emails above: those are hard-worded around
+// "outside standard hours" and (in the approved-email case) Zelle, neither of
+// which means anything for a stay, and Zelle is fully removed as a payment
+// method anyway. Kept deliberately separate so neither family's copy can leak
+// into the wrong context.
+// ---------------------------------------------------------------------------
+
+function stayWindow(booking: BookingDto) {
+  const start = new Date(booking.start);
+  const end = new Date(booking.end);
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: "America/New_York",
+    timeZoneName: "short",
+  });
+  return {
+    checkInLabel: fmt.format(start),
+    checkOutLabel: fmt.format(end),
+    nights: nightsFromWindow(booking.start, booking.end),
+  };
+}
+
+/** Nightly rate x nights, using the rate LOCKED IN on the booking row at
+ *  creation (stayNightlyRate) — never the current Lincoln Pricing setting,
+ *  which may have changed since. Same PriceSummary shape as
+ *  computeBookingPricing so formatPriceLinesText/Html can render either. */
+function computeStayBookingPricing(booking: BookingDto): PriceSummary {
+  const nights = nightsFromWindow(booking.start, booking.end);
+  const nightlyRate = booking.stayNightlyRate ?? 0;
+  const base = round2(nightlyRate * nights);
+  const subtotal = base;
+  const cardFee = round2(booking.cardFeeAmount ?? 0);
+  const total = round2(subtotal + cardFee);
+  const lines: PriceLineItem[] = [
+    {
+      label: "Nightly rate",
+      detail: `$${nightlyRate}/night × ${nights} night${nights === 1 ? "" : "s"}`,
+      amount: base,
+    },
+  ];
+  if (cardFee > 0) {
+    lines.push({
+      label: "Card processing fee",
+      detail: "2.9% + $0.30 (passed through from Stripe, non-refundable)",
+      amount: cardFee,
+    });
+  }
+  return {
+    hours: nights * 24,
+    base,
+    guestSurcharge: 0,
+    guestSurchargeRate: 0,
+    cleaningFee: 0,
+    alcoholFee: 0,
+    addonsTotal: 0,
+    promoDiscount: 0,
+    cardFee,
+    subtotal,
+    total,
+    lines,
+    guestTier: "",
+  };
+}
+
+/** Guest acknowledgement: stay request received, card authorised not
+ *  charged, under manual review. */
+export async function sendStayRequestReceivedEmail(booking: BookingDto) {
+  const w = stayWindow(booking);
+  const pricing = computeStayBookingPricing(booking);
+  const guestName = booking.guest.firstName.trim() || "there";
+  const subject = `Studio Clyx — stay request received (${w.nights} nights)`;
+
+  const text = [
+    `Hi ${guestName},`,
+    "",
+    `We've received your request to stay at the Lincoln Apartment — it isn't confirmed yet. Stay requests are reviewed by hand before we confirm.`,
+    "",
+    `Check-in:  ${w.checkInLabel}`,
+    `Check-out: ${w.checkOutLabel}`,
+    `Nights:    ${w.nights}`,
+    `Request:   ${booking.id}`,
+    "",
+    `Your card has been authorised for $${pricing.total.toFixed(2)} but NOT charged. If we can't host this stay, the authorisation is released and you pay nothing.`,
+    "",
+    STAY_CANCELLATION_POLICY_TITLE,
+    ...STAY_CANCELLATION_POLICY_ITEMS.map((i) => `- ${i}`),
+    "",
+    STAY_CANCELLATION_POLICY_ACKNOWLEDGEMENT,
+    "",
+    `We'll come back to you as soon as we can.`,
+    "",
+    `— Studio Clyx`,
+  ].join("\n");
+
+  const html = requestShell(
+    "We've got your stay request",
+    `Hi ${escapeHtml(guestName)}, this <strong>isn't confirmed yet</strong> — stay requests are reviewed by hand.`,
+    `${row("Check-in", w.checkInLabel)}${row("Check-out", w.checkOutLabel)}${row(
+      "Nights",
+      String(w.nights)
+    )}${row("Request", booking.id, true)}`,
+    `<div style="border-top:1px solid #D4D1CA;margin-top:18px;padding-top:18px;">
+       <p style="margin:0;font-size:14px;line-height:1.55;">Your card has been authorised for <strong>$${pricing.total.toFixed(
+         2
+       )}</strong> but NOT charged. If we can't host this stay, the authorisation is released and you pay nothing.</p>
+     </div>
+     <div style="border-top:1px solid #D4D1CA;margin-top:18px;padding-top:18px;">
+       <div style="font-size:11px;letter-spacing:0.12em;text-transform:uppercase;color:#7A7974;font-weight:600;">${escapeHtml(
+         STAY_CANCELLATION_POLICY_TITLE
+       )}</div>
+       <ul style="margin:8px 0 0 0;padding-left:18px;font-size:13px;line-height:1.6;color:#28251D;">
+         ${STAY_CANCELLATION_POLICY_ITEMS.map(
+           (i) => `<li style="margin-bottom:4px;">${escapeHtml(i)}</li>`
+         ).join("")}
+       </ul>
+     </div>`
+  );
+
+  return sendResendEmail({
+    to: booking.guest.email,
+    subject,
+    text,
+    html,
+    label: "stay request received",
+    bookingId: booking.id,
+  });
+}
+
+/** Owner alert for a stay request awaiting a decision — carries the manual
+ *  vetting checklist directly in the email, not just in the admin tab, so
+ *  it's in front of the operator wherever they first see the request. */
+export async function sendOwnerStayRequestAlert(booking: BookingDto) {
+  const recipients = getOwnerAlertRecipients();
+  if (recipients.length === 0) {
+    console.log("[integrations] no OWNER_ALERT_EMAILS set; skipping stay request alert");
+    return { ok: true, mode: "simulation" as const, reason: "no recipients" };
+  }
+  const w = stayWindow(booking);
+  const pricing = computeStayBookingPricing(booking);
+  const guestName = `${booking.guest.firstName} ${booking.guest.lastName}`.trim();
+  const stripeLink = booking.stripePaymentIntentId
+    ? `https://dashboard.stripe.com/payments/${booking.stripePaymentIntentId}`
+    : null;
+
+  const checklist = [
+    "Call or video-chat the guest before approving — the single best signal there is.",
+    "Does their stated reason for the stay actually make sense for this length of time?",
+    `Guest count (${booking.guestCount}) reasonable for a 2-bedroom apartment?`,
+    "Google their name, email, and phone together.",
+    stripeLink
+      ? `Check the card's AVS/CVC match in Stripe before approving: ${stripeLink}`
+      : "Check the card's AVS/CVC match in Stripe before approving (once authorised).",
+  ];
+
+  const subject = `ACTION: Lincoln stay request — ${w.nights} nights, ${guestName}`;
+  const text = [
+    `A Lincoln Apartment stay request needs your decision.`,
+    "",
+    `Guest:     ${guestName} (${booking.guest.email})`,
+    `Phone:     ${booking.guest.phone || "not provided"}`,
+    `Check-in:  ${w.checkInLabel}`,
+    `Check-out: ${w.checkOutLabel}`,
+    `Nights:    ${w.nights}`,
+    `Guests:    ${booking.guestCount}`,
+    `Total:     $${pricing.total.toFixed(2)}`,
+    `Request:   ${booking.id}`,
+    "",
+    booking.activityNote ? `Why they say they need the stay:\n${booking.activityNote}\n` : "",
+    `Card AUTHORISED (not charged). Approving captures $${pricing.total.toFixed(
+      2
+    )}; declining releases it. Capture within ~7 days of the authorisation.`,
+    "",
+    `Before you approve:`,
+    ...checklist.map((c) => `  - ${c}`),
+    "",
+    `Approve or decline in the admin panel. The slot is held for 24 hours.`,
+  ]
+    .filter((l) => l !== "")
+    .join("\n");
+
+  const html = requestShell(
+    "Lincoln stay request",
+    `<strong>${escapeHtml(guestName)}</strong> asked for ${w.nights} nights at Lincoln Apartment. Nothing is confirmed and no money has moved.`,
+    `${row("Guest", guestName)}${row("Email", booking.guest.email)}${row(
+      "Phone",
+      booking.guest.phone || "not provided"
+    )}${row("Check-in", w.checkInLabel)}${row("Check-out", w.checkOutLabel)}${row(
+      "Nights",
+      String(w.nights)
+    )}${row("Guests", String(booking.guestCount))}${row(
+      "Total",
+      `$${pricing.total.toFixed(2)}`
+    )}${row("Request", booking.id, true)}`,
+    `${
+      booking.activityNote
+        ? `<div style="border-top:1px solid #D4D1CA;margin-top:18px;padding-top:18px;">
+             <div style="font-size:11px;letter-spacing:0.12em;text-transform:uppercase;color:#7A7974;font-weight:600;">Why they say they need the stay</div>
+             <p style="margin:8px 0 0 0;font-size:14px;line-height:1.55;white-space:pre-wrap;">${escapeHtml(
+               booking.activityNote
+             )}</p>
+           </div>`
+        : ""
+    }
+     <div style="border-top:1px solid #D4D1CA;margin-top:18px;padding-top:18px;">
+       <p style="margin:0;font-size:14px;line-height:1.55;">Card AUTHORISED (not charged). Approving captures $${pricing.total.toFixed(
+         2
+       )}; declining releases it.</p>
+     </div>
+     <div style="border-top:1px solid #D4D1CA;margin-top:18px;padding-top:18px;">
+       <div style="font-size:11px;letter-spacing:0.12em;text-transform:uppercase;color:#7A7974;font-weight:600;">Before you approve</div>
+       <ul style="margin:8px 0 0 0;padding-left:18px;font-size:13px;line-height:1.7;color:#28251D;">
+         ${checklist
+           .map((c) => {
+             if (!stripeLink || !c.includes(stripeLink)) {
+               return `<li style="margin-bottom:4px;">${escapeHtml(c)}</li>`;
+             }
+             const before = c.slice(0, c.indexOf(stripeLink));
+             return `<li style="margin-bottom:4px;">${escapeHtml(
+               before
+             )}<a href="${stripeLink}">${escapeHtml(stripeLink)}</a></li>`;
+           })
+           .join("")}
+       </ul>
+       <p style="margin:10px 0 0 0;font-size:14px;line-height:1.55;color:#7A7974;">Approve or decline in the admin panel. The slot is held for 24 hours.</p>
+     </div>`
+  );
+
+  return sendResendEmail({
+    to: recipients,
+    subject,
+    text,
+    html,
+    label: "lincoln stay request alert",
+    bookingId: booking.id,
+  });
+}
+
+/** Stay request declined — authorisation released, no charge. Separate from
+ *  sendRequestDeclinedEmail so no "outside standard hours" framing can leak
+ *  into a stay guest's inbox. */
+export async function sendStayRequestDeclinedEmail(
+  booking: BookingDto,
+  reason?: string
+) {
+  const w = stayWindow(booking);
+  const guestName = booking.guest.firstName.trim() || "there";
+  const subject = `Studio Clyx — we can't host your stay (${w.checkInLabel})`;
+
+  const text = [
+    `Hi ${guestName},`,
+    "",
+    `Unfortunately we can't host your stay at the Lincoln Apartment starting ${w.checkInLabel}.`,
+    ...(reason ? ["", reason] : []),
+    "",
+    `Your card authorisation has been released — you have not been charged.`,
+    "",
+    CANCELLATION_CONTACT_LINE,
+    "",
+    `— Studio Clyx`,
+  ].join("\n");
+
+  const html = requestShell(
+    "We can't host this stay",
+    `Hi ${escapeHtml(guestName)}, sorry — we can't host a stay starting ${escapeHtml(
+      w.checkInLabel
+    )}.`,
+    `${row("Check-in", w.checkInLabel)}${row("Check-out", w.checkOutLabel)}${row(
+      "Nights",
+      String(w.nights)
+    )}`,
+    `${
+      reason
+        ? `<div style="border-top:1px solid #D4D1CA;margin-top:18px;padding-top:18px;">
+             <p style="margin:0;font-size:14px;line-height:1.6;white-space:pre-wrap;">${escapeHtml(
+               reason
+             )}</p>
+           </div>`
+        : ""
+    }
+     <div style="border-top:1px solid #D4D1CA;margin-top:18px;padding-top:18px;">
+       <p style="margin:0;font-size:14px;line-height:1.55;"><strong>Your card authorisation has been released — you have not been charged.</strong></p>
+       <p style="margin:10px 0 0 0;font-size:13px;line-height:1.55;color:#7A7974;">${escapeHtml(
+         CANCELLATION_CONTACT_LINE
+       )}</p>
+     </div>`
+  );
+
+  return sendResendEmail({
+    to: booking.guest.email,
+    subject,
+    text,
+    html,
+    label: "stay request declined",
+    bookingId: booking.id,
+  });
+}
+
+/** Stay confirmed — the card was captured on approval. Replaces
+ *  sendConfirmationEmail for a stay booking (that function assumes hourly
+ *  pricing and would show nonsense: $0/hr x hundreds of hours). */
+export async function sendStayConfirmedEmail(booking: BookingDto) {
+  const w = stayWindow(booking);
+  const pricing = computeStayBookingPricing(booking);
+  const guestName = booking.guest.firstName.trim() || "there";
+  const subject = `Studio Clyx — your stay is confirmed (${w.nights} nights)`;
+
+  const text = [
+    `Hi ${guestName},`,
+    "",
+    `Your stay at the Lincoln Apartment is confirmed.`,
+    "",
+    `Booking ID: ${booking.id}`,
+    `Check-in:   ${w.checkInLabel}`,
+    `Check-out:  ${w.checkOutLabel}`,
+    `Nights:     ${w.nights}`,
+    "",
+    "Price breakdown:",
+    ...formatPriceLinesText(pricing),
+    "",
+    `Charged to your card — $${pricing.total.toFixed(2)} total${
+      pricing.cardFee > 0
+        ? ` (includes $${pricing.cardFee.toFixed(2)} card processing fee)`
+        : ""
+    }. A receipt was emailed to you by Stripe.`,
+    "",
+    STAY_CANCELLATION_POLICY_TITLE,
+    ...STAY_CANCELLATION_POLICY_ITEMS.map((i) => `- ${i}`),
+    "",
+    STAY_CANCELLATION_POLICY_ACKNOWLEDGEMENT,
+    CANCELLATION_CONTACT_LINE,
+    "",
+    `We'll follow up with entry instructions separately.`,
+    "",
+    `— Studio Clyx`,
+  ].join("\n");
+
+  const html = requestShell(
+    "Your stay is confirmed",
+    `Hi ${escapeHtml(guestName)}, you're all set — details below.`,
+    `${row("Booking ID", booking.id, true)}${row("Check-in", w.checkInLabel)}${row(
+      "Check-out",
+      w.checkOutLabel
+    )}${row("Nights", String(w.nights))}${row("Total", `$${pricing.total.toFixed(2)}`)}`,
+    `<div style="border-top:1px solid #D4D1CA;margin-top:18px;padding-top:18px;">
+       <div style="font-size:11px;letter-spacing:0.12em;text-transform:uppercase;color:#7A7974;font-weight:600;">Price breakdown</div>
+       <div style="margin-top:8px;">${formatPriceLinesHtml(pricing)}</div>
+     </div>
+     <div style="border-top:1px solid #D4D1CA;margin-top:18px;padding-top:18px;">
+       <div style="font-size:11px;letter-spacing:0.12em;text-transform:uppercase;color:#7A7974;font-weight:600;">${escapeHtml(
+         STAY_CANCELLATION_POLICY_TITLE
+       )}</div>
+       <ul style="margin:8px 0 0 0;padding-left:18px;font-size:13px;line-height:1.6;color:#28251D;">
+         ${STAY_CANCELLATION_POLICY_ITEMS.map(
+           (i) => `<li style="margin-bottom:4px;">${escapeHtml(i)}</li>`
+         ).join("")}
+       </ul>
+       <p style="margin:10px 0 0 0;font-size:13px;line-height:1.55;color:#7A7974;">${escapeHtml(
+         CANCELLATION_CONTACT_LINE
+       )}</p>
+     </div>`
+  );
+
+  return sendResendEmail({
+    to: booking.guest.email,
+    subject,
+    text,
+    html,
+    label: "stay confirmed",
     bookingId: booking.id,
   });
 }

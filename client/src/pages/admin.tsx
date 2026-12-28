@@ -371,11 +371,14 @@ function AdminConsole() {
             />
           ) : (
             pending.map((b) => (
-              <BookingRow
-                key={b.id}
-                booking={b}
-                now={now}
-                actions={
+              <div key={b.id}>
+                {b.requiresApproval && !b.approvedAt && b.activityId === "stay" && (
+                  <StayVettingChecklist booking={b} />
+                )}
+                <BookingRow
+                  booking={b}
+                  now={now}
+                  actions={
                   b.requiresApproval && !b.approvedAt ? (
                     <>
                       <Button
@@ -444,7 +447,8 @@ function AdminConsole() {
                   </>
                   )
                 }
-              />
+                />
+              </div>
             ))
           )}
         </TabsContent>
@@ -851,6 +855,53 @@ function KpiPill({ label, value, tone }: { label: string; value: number; tone: "
           )}
         />
       </div>
+    </div>
+  );
+}
+
+// Manual-vetting checklist for a Lincoln Apartment stay request awaiting
+// approval. The same checklist is in the owner alert email (so it's in front
+// of the operator the moment the request lands), surfaced again here so it's
+// sitting right next to the Approve/Decline buttons when they come back to
+// act on it.
+function StayVettingChecklist({ booking }: { booking: Booking }) {
+  const stripeLink = booking.stripePaymentIntentId
+    ? `https://dashboard.stripe.com/payments/${booking.stripePaymentIntentId}`
+    : null;
+  return (
+    <div className="mb-2 rounded-md border border-amber-500/30 bg-amber-500/5 p-3.5 text-xs">
+      <div className="flex items-center gap-1.5 font-medium text-amber-800 dark:text-amber-300">
+        <AlertTriangle className="w-3.5 h-3.5" />
+        Before you approve this stay
+      </div>
+      {booking.activityNote && (
+        <div className="mt-2 rounded-sm bg-background/60 p-2.5 text-[11px] leading-relaxed">
+          <span className="text-muted-foreground">Why they say they need it: </span>
+          <span className="whitespace-pre-wrap">{booking.activityNote}</span>
+        </div>
+      )}
+      <ul className="mt-2 space-y-1 text-[11px] leading-relaxed text-muted-foreground">
+        <li>• Call or video-chat the guest — the single best signal there is.</li>
+        <li>• Does their stated reason actually fit this length of stay?</li>
+        <li>• Guest count ({booking.guestCount}) reasonable for a 2-bedroom apartment?</li>
+        <li>• Google their name, email, and phone together.</li>
+        <li>
+          •{" "}
+          {stripeLink ? (
+            <a
+              href={stripeLink}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-primary hover:underline"
+            >
+              Check the card's AVS/CVC match in Stripe
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          ) : (
+            "Check the card's AVS/CVC match in Stripe before approving."
+          )}
+        </li>
+      </ul>
     </div>
   );
 }

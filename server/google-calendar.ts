@@ -48,6 +48,7 @@ const ACTIVITY_LABELS: Record<BookingDto["activityId"], string> = {
   production: "Production",
   meeting: "Meeting",
   event: "Event",
+  stay: "Monthly Stay",
 };
 
 const SCOPES = "https://www.googleapis.com/auth/calendar";

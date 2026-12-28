@@ -11,6 +11,7 @@ import {
 } from "@shared/schema";
 import {
   ACTIVITIES,
+  activityById,
   ACTIVITY_NOTE_MAX,
   ACTIVITY_NOTE_MIN,
   ActivityId,
@@ -18,6 +19,8 @@ import {
   Booking,
   bookingIncludesNightHours,
   computePriceBreakdown,
+  computeStayPriceBreakdown,
+  validateStayDates,
   fmtDayLong,
   fmtMoney,
   fmtTime12,
@@ -33,6 +36,7 @@ import {
   SPACES,
 } from "@/lib/booking-data";
 import { Scheduler } from "@/components/scheduler";
+import { StayDatePicker } from "@/components/stay-date-picker";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -57,6 +61,7 @@ import {
   fetchStripeIntentForBooking,
   useBookings,
   usePublicAddOns,
+  usePublicStayPricing,
   useStripeConfig,
   type StripeIntentResult,
 } from "@/lib/booking-store";
@@ -68,6 +73,9 @@ import {
   CANCELLATION_POLICY_ACKNOWLEDGEMENT,
   CANCELLATION_POLICY_ITEMS,
   CANCELLATION_POLICY_TITLE,
+  STAY_CANCELLATION_POLICY_ACKNOWLEDGEMENT,
+  STAY_CANCELLATION_POLICY_ITEMS,
+  STAY_CANCELLATION_POLICY_TITLE,
 } from "@shared/cancellation-policy";
 
 export default function BookPage() {
@@ -91,6 +99,33 @@ export default function BookPage() {
   const [spaceId, setSpaceId] = useState<SpaceId>("studio-1");
   const [activityId, setActivityId] = useState<ActivityId>("production");
   const [selection, setSelection] = useState<{ start: Date; end: Date } | null>(null);
+
+  // Lincoln Apartment only: an hourly "session" (the normal flow above) or a
+  // monthly "stay". Meaningless for every other space, where it's always
+  // "session" — see the effect below that resets it on a space change.
+  const [bookingMode, setBookingMode] = useState<"session" | "stay">("session");
+  const [checkInDate, setCheckInDate] = useState("");
+  const [checkOutDate, setCheckOutDate] = useState("");
+  const isStayMode = spaceId === "lincoln-apartment" && bookingMode === "stay";
+  // Leaving Lincoln (or Lincoln itself resetting elsewhere) must not leave
+  // "stay" selected underneath a space that was never offered it.
+  useEffect(() => {
+    if (spaceId !== "lincoln-apartment" && bookingMode === "stay") {
+      setBookingMode("session");
+    }
+  }, [spaceId, bookingMode]);
+  const { data: stayPricing } = usePublicStayPricing();
+  const stayDateValidation = useMemo(
+    () =>
+      isStayMode && checkInDate && checkOutDate
+        ? validateStayDates({
+            checkInDate,
+            checkOutDate,
+            minNights: stayPricing?.minNights ?? 30,
+          })
+        : null,
+    [isStayMode, checkInDate, checkOutDate, stayPricing]
+  );
 
   const [guestCount, setGuestCount] = useState<number>(1);
   const [activityNote, setActivityNote] = useState("");
@@ -142,8 +177,15 @@ export default function BookPage() {
     ? Math.round((selection.end.getTime() - selection.start.getTime()) / (30 * 60 * 1000))
     : 0;
   const hours = slots * 0.5;
-  const isComplete = !!selection && slots > 0;
-  const isChoosingEnd = !!selection && slots === 0;
+  // isComplete is the single biggest lever in this file — the Book Now button,
+  // the policy-acceptance gate, and the price-breakdown computation all key off
+  // it, for BOTH modes. Made mode-aware here rather than threading a second,
+  // parallel "is a stay ready to submit" check through every one of those
+  // downstream sites.
+  const isComplete = isStayMode
+    ? !!stayDateValidation?.ok
+    : !!selection && slots > 0;
+  const isChoosingEnd = !isStayMode && !!selection && slots === 0;
 
   const selectedAddOns = useMemo<SelectedAddOn[]>(() => {
     if (!addOnCatalog) return [];
@@ -193,6 +235,14 @@ export default function BookPage() {
 
   const breakdown = useMemo<PriceBreakdown | null>(() => {
     if (!isComplete) return null;
+    if (isStayMode) {
+      if (!stayDateValidation?.ok) return null;
+      return computeStayPriceBreakdown({
+        nightlyRate: stayPricing?.nightlyRate ?? 0,
+        nights: stayDateValidation.nights,
+        paymentMethod,
+      });
+    }
     return computePriceBreakdown({
       activity,
       slots,
@@ -211,6 +261,9 @@ export default function BookPage() {
     });
   }, [
     isComplete,
+    isStayMode,
+    stayDateValidation,
+    stayPricing,
     activity,
     slots,
     guestCount,
@@ -289,6 +342,7 @@ export default function BookPage() {
   if (!phoneValid) missingRequired.push(phone.trim() ? "A valid phone number" : "Phone number");
   if (!guestCountValid) missingRequired.push("Guest count");
   if (!activityNoteValid) missingRequired.push("What you're planning");
+  if (isStayMode && !stayDateValidation?.ok) missingRequired.push("Check-in and check-out dates");
 
   function setAddonQuantity(item: AddOnCatalogItem, qty: number) {
     setAddonQty((prev) => {
@@ -307,26 +361,52 @@ export default function BookPage() {
       setAttemptedBook(true);
       return;
     }
-    if (!isComplete || !selection || !policyAccepted || createHoldPending) return;
+    if (isStayMode) {
+      if (!isComplete || !stayDateValidation?.ok || !policyAccepted || createHoldPending)
+        return;
+    } else if (!isComplete || !selection || !policyAccepted || createHoldPending) {
+      return;
+    }
     try {
-      const b = await createHoldAsync({
-        spaceId,
-        activityId,
-        start: selection.start.toISOString(),
-        end: selection.end.toISOString(),
-        guest: {
-          firstName: first.trim(),
-          lastName: last.trim(),
-          email: email.trim(),
-          phone: phone.trim() || undefined,
-        },
-        guestCount,
-        activityNote: activityNote.trim(),
-        alcohol,
-        addons: selectedAddOns.map((a) => ({ addOnId: a.addOnId, quantity: a.quantity })),
-        paymentMethod,
-        promoCode: appliedPromo ?? undefined,
-      });
+      const guest = {
+        firstName: first.trim(),
+        lastName: last.trim(),
+        email: email.trim(),
+        phone: phone.trim() || undefined,
+      };
+      const b = await createHoldAsync(
+        isStayMode && stayDateValidation?.ok
+          ? {
+              spaceId,
+              activityId: "stay",
+              // Required by the schema for the client's own preview; the
+              // server independently re-derives the real window from
+              // checkInDate/checkOutDate and ignores these.
+              start: stayDateValidation.start,
+              end: stayDateValidation.end,
+              checkInDate,
+              checkOutDate,
+              guest,
+              guestCount,
+              activityNote: activityNote.trim(),
+              alcohol: false,
+              addons: [],
+              paymentMethod,
+            }
+          : {
+              spaceId,
+              activityId,
+              start: selection!.start.toISOString(),
+              end: selection!.end.toISOString(),
+              guest,
+              guestCount,
+              activityNote: activityNote.trim(),
+              alcohol,
+              addons: selectedAddOns.map((a) => ({ addOnId: a.addOnId, quantity: a.quantity })),
+              paymentMethod,
+              promoCode: appliedPromo ?? undefined,
+            }
+      );
       setHeldBooking(b);
       setHeldBreakdown(breakdown);
       setStripeError(null);
@@ -540,6 +620,52 @@ export default function BookPage() {
             </div>
           </Section>
 
+          {/* Lincoln Apartment: session (hourly) vs. monthly stay. Only
+              offered for Lincoln — every other space only ever has a session. */}
+          {spaceId === "lincoln-apartment" && (
+            <Section title="Booking type" eyebrow="03">
+              <div className="grid grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={() => setBookingMode("session")}
+                  data-testid="button-mode-session"
+                  className={cn(
+                    "rounded-md border p-3.5 text-left transition",
+                    "hover-elevate active-elevate-2",
+                    bookingMode === "session"
+                      ? "border-primary bg-primary/5"
+                      : "border-card-border bg-card"
+                  )}
+                >
+                  <span className="font-medium">Book a session</span>
+                  <p className="mt-1.5 text-xs text-muted-foreground">
+                    An hourly production shoot, same as the other studios.
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBookingMode("stay")}
+                  data-testid="button-mode-stay"
+                  className={cn(
+                    "rounded-md border p-3.5 text-left transition",
+                    "hover-elevate active-elevate-2",
+                    bookingMode === "stay"
+                      ? "border-primary bg-primary/5"
+                      : "border-card-border bg-card"
+                  )}
+                >
+                  <span className="font-medium">Book a monthly stay</span>
+                  <p className="mt-1.5 text-xs text-muted-foreground">
+                    Live there for {stayPricing?.minNights ?? 30}+ nights. Reviewed
+                    by hand before confirming.
+                  </p>
+                </button>
+              </div>
+            </Section>
+          )}
+
+          {!isStayMode && (
+          <>
           {/* Activity */}
           <Section title="Activity" eyebrow="03">
             {/* Column count tracks how many options this space actually has —
@@ -931,6 +1057,114 @@ export default function BookPage() {
               </>
             )}
           </Section>
+          </>
+          )}
+
+          {isStayMode && (
+            <>
+              <Section
+                title="Dates"
+                eyebrow="04"
+                note="Check-in 3:00 PM, check-out 11:00 AM — New York time."
+              >
+                <StayDatePicker
+                  spaceId={spaceId}
+                  bookings={bookings}
+                  minNights={stayPricing?.minNights ?? 30}
+                  nightlyRate={stayPricing?.nightlyRate ?? 0}
+                  checkInDate={checkInDate}
+                  checkOutDate={checkOutDate}
+                  onChange={(ci, co) => {
+                    setCheckInDate(ci);
+                    setCheckOutDate(co);
+                  }}
+                />
+              </Section>
+
+              <Section title="Guests & details" eyebrow="05">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <Field
+                    label="Number of occupants"
+                    required
+                    hint={`1–${GUEST_MAX} max`}
+                    error={
+                      !guestCountValid
+                        ? `Enter a number between ${GUEST_MIN} and ${GUEST_MAX}.`
+                        : undefined
+                    }
+                  >
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="icon"
+                        className="h-9 w-9"
+                        onClick={() => setGuestCount((c) => Math.max(GUEST_MIN, c - 1))}
+                        disabled={guestCount <= GUEST_MIN}
+                        aria-label="Decrease occupants"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                      </Button>
+                      <Input
+                        type="number"
+                        inputMode="numeric"
+                        min={GUEST_MIN}
+                        max={GUEST_MAX}
+                        value={guestCount}
+                        onChange={(e) => {
+                          const n = parseInt(e.target.value || "1", 10);
+                          if (Number.isFinite(n)) {
+                            setGuestCount(Math.max(GUEST_MIN, Math.min(GUEST_MAX, n)));
+                          }
+                        }}
+                        className="text-center font-mono w-20"
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="icon"
+                        className="h-9 w-9"
+                        onClick={() => setGuestCount((c) => Math.min(GUEST_MAX, c + 1))}
+                        disabled={guestCount >= GUEST_MAX}
+                        aria-label="Increase occupants"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </Button>
+                    </div>
+                  </Field>
+                </div>
+
+                <div className="mt-4">
+                  <Field label="Why do you need this stay?" required error={activityNoteError}>
+                    <Textarea
+                      value={activityNote}
+                      onChange={(e) => setActivityNote(e.target.value)}
+                      onBlur={() => setActivityNoteTouched(true)}
+                      rows={3}
+                      maxLength={ACTIVITY_NOTE_MAX}
+                      placeholder="e.g. Relocating for a 6-week work assignment in Brooklyn, starting mid-March."
+                      aria-invalid={!!activityNoteError}
+                      className={cn(
+                        "resize-y min-h-[76px]",
+                        activityNoteError ? "border-destructive" : undefined
+                      )}
+                    />
+                  </Field>
+                  <div className="mt-1.5 flex items-start justify-between gap-3">
+                    <p className="text-[11px] text-muted-foreground leading-relaxed">
+                      Stay requests are reviewed by hand before confirming — this
+                      helps us review yours quickly.
+                    </p>
+                    <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
+                      {activityNoteLength < ACTIVITY_NOTE_MIN
+                        ? `${ACTIVITY_NOTE_MIN - activityNoteLength} more`
+                        : `${activityNoteLength}/${ACTIVITY_NOTE_MAX}`}
+                    </span>
+                  </div>
+                </div>
+              </Section>
+            </>
+          )}
         </div>
 
         {/* RIGHT: sticky summary */}
@@ -944,7 +1178,15 @@ export default function BookPage() {
             </div>
             <dl className="divide-y divide-card-border text-sm">
               <SummaryRow icon={<MapPin className="w-3.5 h-3.5" />} label="Space" value={space.name} />
-              <SummaryRow icon={<Tag className="w-3.5 h-3.5" />} label="Activity" value={`${activity.name} · $${activity.rate}/hr`} />
+              {isStayMode ? (
+                <SummaryRow
+                  icon={<Tag className="w-3.5 h-3.5" />}
+                  label="Booking"
+                  value={`Monthly stay${stayPricing ? ` · $${stayPricing.nightlyRate}/night` : ""}`}
+                />
+              ) : (
+                <SummaryRow icon={<Tag className="w-3.5 h-3.5" />} label="Activity" value={`${activity.name} · $${activity.rate}/hr`} />
+              )}
               <SummaryRow
                 icon={<User className="w-3.5 h-3.5" />}
                 label="Guest"
@@ -958,15 +1200,17 @@ export default function BookPage() {
               {phone && <SummaryRow icon={<Phone className="w-3.5 h-3.5" />} label="Phone" value={phone} />}
               <SummaryRow
                 icon={<Users className="w-3.5 h-3.5" />}
-                label="Guests"
+                label={isStayMode ? "Occupants" : "Guests"}
                 value={`${guestCount} ${guestCount === 1 ? "guest" : "guests"}`}
               />
-              <SummaryRow
-                icon={<Wine className="w-3.5 h-3.5" />}
-                label="Alcohol"
-                value={alcohol ? "Yes (+$50)" : <span className="text-muted-foreground">No</span>}
-              />
-              {selectedAddOns.length > 0 && (
+              {!isStayMode && (
+                <SummaryRow
+                  icon={<Wine className="w-3.5 h-3.5" />}
+                  label="Alcohol"
+                  value={alcohol ? "Yes (+$50)" : <span className="text-muted-foreground">No</span>}
+                />
+              )}
+              {!isStayMode && selectedAddOns.length > 0 && (
                 <SummaryRow
                   icon={<ShoppingBag className="w-3.5 h-3.5" />}
                   label="Add-ons"
@@ -980,7 +1224,22 @@ export default function BookPage() {
 
               <div className="px-5 py-4">
                 <div className="text-eyebrow mb-2">When</div>
-                {isComplete ? (
+                {isStayMode ? (
+                  isComplete && stayDateValidation?.ok ? (
+                    <div className="space-y-1">
+                      <div className="font-medium tracking-tight" data-testid="text-selection-day">
+                        {checkInDate} → {checkOutDate}
+                      </div>
+                      <div className="text-xs text-muted-foreground font-mono">
+                        {stayDateValidation.nights} nights
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="text-sm text-muted-foreground italic">
+                      Pick check-in and check-out dates.
+                    </div>
+                  )
+                ) : isComplete ? (
                   <div className="space-y-1">
                     <div className="font-medium tracking-tight" data-testid="text-selection-day">
                       {fmtDayLong(selection!.start)}
@@ -1058,8 +1317,8 @@ export default function BookPage() {
               </div>
             </dl>
             <div className="p-4 border-t border-card-border space-y-3">
-              {/* Promo code */}
-              {!promoOpen && !appliedPromo ? (
+              {/* Promo code — not offered on stays. */}
+              {isStayMode ? null : !promoOpen && !appliedPromo ? (
                 <button
                   type="button"
                   onClick={() => setPromoOpen(true)}
@@ -1136,7 +1395,7 @@ export default function BookPage() {
                 </div>
               )}
 
-              <CancellationPolicyNotice />
+              <CancellationPolicyNotice stay={isStayMode} />
 
               <label className="flex items-start gap-2.5 rounded-md border border-card-border bg-background/35 p-3 text-xs leading-relaxed cursor-pointer">
                 <input
@@ -1161,7 +1420,13 @@ export default function BookPage() {
                 disabled={createHoldPending}
                 data-testid="button-book-now"
               >
-                {createHoldPending ? "Placing hold…" : "Book now"}
+                {createHoldPending
+                  ? isStayMode
+                    ? "Sending request…"
+                    : "Placing hold…"
+                  : isStayMode
+                  ? "Request this stay"
+                  : "Book now"}
                 <ArrowRight className="w-4 h-4 ml-1.5" />
               </Button>
               {attemptedBook && missingRequired.length > 0 && (
@@ -1180,17 +1445,22 @@ export default function BookPage() {
                   Complete guest details to continue.
                 </p>
               )}
-              {guestValid && !selection && (
+              {guestValid && !isStayMode && !selection && (
                 <p className="text-[11px] text-muted-foreground text-center">
                   Pick a start and end on the calendar.
                 </p>
               )}
-              {guestValid && isChoosingEnd && (
+              {guestValid && isStayMode && !isComplete && (
+                <p className="text-[11px] text-muted-foreground text-center">
+                  Pick check-in and check-out dates.
+                </p>
+              )}
+              {guestValid && !isStayMode && isChoosingEnd && (
                 <p className="text-[11px] text-primary text-center">
                   Click an end time on the calendar.
                 </p>
               )}
-              {guestValid && selection && !policyAccepted && (
+              {guestValid && isComplete && !policyAccepted && (
                 <p className="text-[11px] text-muted-foreground text-center">
                   Review and accept the cancellation policy to continue.
                 </p>
@@ -1331,14 +1601,29 @@ export default function BookPage() {
       <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
         <DialogContent className="sm:max-w-md max-h-[90vh] overflow-y-auto" data-testid="dialog-confirm">
           <DialogHeader>
-            <div className="text-eyebrow text-primary mb-1.5">One step left</div>
+            <div className="text-eyebrow text-primary mb-1.5">
+              {heldBooking?.requiresApproval ? "Awaiting our review" : "One step left"}
+            </div>
             <DialogTitle className="tracking-tight">
-              Pay by card to confirm your booking
+              {heldBooking?.requiresApproval
+                ? "Authorise your card to submit this stay request"
+                : "Pay by card to confirm your booking"}
             </DialogTitle>
             <DialogDescription className="leading-relaxed pt-1">
-              Enter your card details below. Your booking is confirmed the
-              moment the payment clears, and you'll receive a confirmation
-              email right after.
+              {heldBooking?.requiresApproval ? (
+                <>
+                  Stay requests are reviewed by hand. Enter your card to submit
+                  the request — it's <strong>authorised, not charged</strong>.
+                  We only take payment if we approve it, and if we can't host
+                  it the authorisation is released.
+                </>
+              ) : (
+                <>
+                  Enter your card details below. Your booking is confirmed the
+                  moment the payment clears, and you'll receive a confirmation
+                  email right after.
+                </>
+              )}
             </DialogDescription>
           </DialogHeader>
 
@@ -1347,17 +1632,29 @@ export default function BookPage() {
               <ConfirmRow label="Space" value={SPACES.find((s) => s.id === heldBooking.spaceId)!.name} />
               <ConfirmRow
                 label="Activity"
-                value={ACTIVITIES.find((a) => a.id === heldBooking.activityId)!.name}
+                value={activityById(heldBooking.activityId).name}
               />
-              <ConfirmRow
-                label="When"
-                value={
-                  <span className="font-mono text-xs tabular-nums">
-                    {fmtTime12(new Date(heldBooking.start))} → {fmtTime12(new Date(heldBooking.end))} ·{" "}
-                    {fmtDayLong(new Date(heldBooking.start))}
-                  </span>
-                }
-              />
+              {heldBooking.activityId === "stay" ? (
+                <ConfirmRow
+                  label="Dates"
+                  value={
+                    <span className="font-mono text-xs tabular-nums">
+                      {fmtDayLong(new Date(heldBooking.start))} →{" "}
+                      {fmtDayLong(new Date(heldBooking.end))}
+                    </span>
+                  }
+                />
+              ) : (
+                <ConfirmRow
+                  label="When"
+                  value={
+                    <span className="font-mono text-xs tabular-nums">
+                      {fmtTime12(new Date(heldBooking.start))} → {fmtTime12(new Date(heldBooking.end))} ·{" "}
+                      {fmtDayLong(new Date(heldBooking.start))}
+                    </span>
+                  }
+                />
+              )}
               <ConfirmRow
                 label="Guests"
                 value={`${heldBooking.guestCount} ${heldBooking.guestCount === 1 ? "guest" : "guests"}`}
@@ -1418,7 +1715,17 @@ export default function BookPage() {
             </div>
           )}
 
-          {/* Payment handoff — card is the only method now. */}
+          {/* Payment handoff — card is the only method now. Same Stripe
+              Element either way; manual-capture (stay) vs. automatic-capture
+              (everything else) only changes what Stripe does after the guest
+              submits, not what they see here. */}
+          {heldBooking?.requiresApproval && (
+            <div className="mt-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-3.5 py-3 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200">
+              Your card will be <strong>authorised, not charged</strong>, once you
+              submit below. We'll review your request and only capture payment
+              if we approve it.
+            </div>
+          )}
           <div className="mt-3 space-y-2">
             {stripeError && (
               <div className="rounded-md border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">
@@ -1443,7 +1750,7 @@ export default function BookPage() {
             )}
           </div>
 
-          <CancellationPolicyNotice compact />
+          <CancellationPolicyNotice compact stay={heldBooking?.activityId === "stay"} />
 
           <DialogFooter className="mt-3">
             <Button variant="outline" onClick={() => setConfirmOpen(false)} data-testid="button-close-confirm">
@@ -1536,7 +1843,18 @@ function ConfirmRow({ label, value }: { label: string; value: React.ReactNode })
   );
 }
 
-function CancellationPolicyNotice({ compact = false }: { compact?: boolean }) {
+function CancellationPolicyNotice({
+  compact = false,
+  stay = false,
+}: {
+  compact?: boolean;
+  stay?: boolean;
+}) {
+  const title = stay ? STAY_CANCELLATION_POLICY_TITLE : CANCELLATION_POLICY_TITLE;
+  const items = stay ? STAY_CANCELLATION_POLICY_ITEMS : CANCELLATION_POLICY_ITEMS;
+  const acknowledgement = stay
+    ? STAY_CANCELLATION_POLICY_ACKNOWLEDGEMENT
+    : CANCELLATION_POLICY_ACKNOWLEDGEMENT;
   return (
     <div
       className={cn(
@@ -1545,17 +1863,19 @@ function CancellationPolicyNotice({ compact = false }: { compact?: boolean }) {
       )}
       data-testid={compact ? "card-cancellation-policy-dialog" : "card-cancellation-policy"}
     >
-      <div className="text-eyebrow text-primary mb-2">{CANCELLATION_POLICY_TITLE}</div>
-      <p className="text-xs text-muted-foreground leading-relaxed mb-2">
-        Bookings are confirmed upon receipt of payment and are subject to the following terms:
-      </p>
+      <div className="text-eyebrow text-primary mb-2">{title}</div>
+      {!stay && (
+        <p className="text-xs text-muted-foreground leading-relaxed mb-2">
+          Bookings are confirmed upon receipt of payment and are subject to the following terms:
+        </p>
+      )}
       <ul className="space-y-1.5 text-[11px] text-muted-foreground leading-relaxed list-disc pl-4">
-        {CANCELLATION_POLICY_ITEMS.map((item) => (
+        {items.map((item) => (
           <li key={item}>{item}</li>
         ))}
       </ul>
       <p className="mt-2 text-[11px] text-foreground leading-relaxed">
-        {CANCELLATION_POLICY_ACKNOWLEDGEMENT}
+        {acknowledgement}
       </p>
       {compact && (
         <p className="mt-2 text-[11px] text-muted-foreground leading-relaxed">

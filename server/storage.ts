@@ -47,6 +47,8 @@ import {
 } from "./google-calendar";
 import { bookingBlocksAvailability } from "@shared/availability";
 import { applyPromoWithRedemption } from "./promo-redemption";
+import { getStayPricing } from "./stay-pricing";
+import { nightsFromWindow, computeStayBaseTotal } from "@shared/stay-booking";
 import type { PromoResult } from "@shared/schema";
 
 // SQLite database file location.
@@ -93,6 +95,7 @@ sqlite.exec(`
     google_calendar_id TEXT,
     payment_method TEXT NOT NULL DEFAULT 'zelle',
     card_fee_amount REAL NOT NULL DEFAULT 0,
+    stay_nightly_rate REAL,
     paid_at INTEGER,
     stripe_payment_intent_id TEXT,
     created_at INTEGER NOT NULL,
@@ -250,6 +253,7 @@ ensureBookingColumn(
   "card_fee_amount",
   "card_fee_amount REAL NOT NULL DEFAULT 0"
 );
+ensureBookingColumn("stay_nightly_rate", "stay_nightly_rate REAL");
 ensureBookingColumn("paid_at", "paid_at INTEGER");
 ensureBookingColumn("stripe_payment_intent_id", "stripe_payment_intent_id TEXT");
 
@@ -259,6 +263,11 @@ export const db = drizzle(sqlite);
 
 const SLOT_MINUTES = 30;
 export const HOLD_DURATION_MINUTES = 60;
+// A stay awaits a manual decision (see the vetting checklist in
+// sendOwnerStayRequestAlert), not an automatic payment check — it needs long
+// enough to actually be reviewed, not just long enough for a bank transfer
+// to clear.
+export const STAY_HOLD_DURATION_MINUTES = 24 * 60;
 export const OWNER_REMINDER_MINUTES = 60;
 
 function addMinutes(d: Date, m: number) {
@@ -309,6 +318,7 @@ function rowToDto(r: BookingRow): BookingDto {
       (r.paymentMethod as BookingDto["paymentMethod"]) ?? "zelle",
     promoCode: r.promoCode ?? undefined,
     cardFeeAmount: r.cardFeeAmount ?? 0,
+    stayNightlyRate: r.stayNightlyRate ?? undefined,
     paidAt: r.paidAt ?? undefined,
     stripePaymentIntentId: r.stripePaymentIntentId ?? undefined,
     createdAt: r.createdAt,
@@ -733,23 +743,45 @@ export class DatabaseStorage implements IStorage {
 
     // Compute card surcharge (server is authoritative) — we gross up so
     // Stripe's fee is fully absorbed by the customer and the merchant nets the
-    // base. createHoldSchema guarantees "card" here; this function is reused
-    // by the out-of-hours request path (handleApprovalRequest), which goes
-    // through the same schema.
+    // base. createHoldSchema guarantees "card" here.
     const paymentMethod = input.paymentMethod;
-    // Resolves the promo (date/activity/hours AND single-use redemption) and
-    // the total in one call — only store the code when it actually applied.
-    const { total: baseTotal, promo } = computeServerBaseTotal({
-      activityId: input.activityId,
-      start: input.start,
-      end: input.end,
-      guestCount: input.guestCount,
-      alcohol: input.alcohol ?? false,
-      addons: resolvedAddons,
-      promoCode: input.promoCode ?? null,
-      guestEmail: input.guest.email,
-    });
-    const promoCode = promo.applied ? promo.code : null;
+
+    // Stays price entirely differently (nightly rate x nights, no guest
+    // surcharge/cleaning/alcohol/add-ons/promo) and need manual approval before
+    // the card is captured, since a 30+ night stay is a materially bigger
+    // commitment than an hourly session. Derived server-side from activityId,
+    // never trusted from the client, same principle as every other pricing
+    // input in this function.
+    const isStay = input.activityId === "stay";
+    let baseTotal: number;
+    let promoCode: string | null;
+    let stayNightlyRate: number | null;
+    if (isStay) {
+      const pricing = getStayPricing();
+      const nights = nightsFromWindow(input.start, input.end);
+      baseTotal = computeStayBaseTotal({
+        nightlyRate: pricing.nightlyRate,
+        nights,
+      });
+      promoCode = null; // promo codes aren't offered on stays
+      stayNightlyRate = pricing.nightlyRate;
+    } else {
+      // Resolves the promo (date/activity/hours AND single-use redemption) and
+      // the total in one call — only store the code when it actually applied.
+      const result = computeServerBaseTotal({
+        activityId: input.activityId,
+        start: input.start,
+        end: input.end,
+        guestCount: input.guestCount,
+        alcohol: input.alcohol ?? false,
+        addons: resolvedAddons,
+        promoCode: input.promoCode ?? null,
+        guestEmail: input.guest.email,
+      });
+      baseTotal = result.total;
+      promoCode = result.promo.applied ? result.promo.code : null;
+      stayNightlyRate = null;
+    }
     const cardFeeAmount =
       paymentMethod === "card" ? computeCardSurcharge(baseTotal) : 0;
 
@@ -770,13 +802,19 @@ export class DatabaseStorage implements IStorage {
       activityNote: input.activityNote,
       alcohol: input.alcohol ?? false,
       addons: JSON.stringify(resolvedAddons),
-      holdExpiresAt: now + HOLD_DURATION_MINUTES * 60 * 1000,
+      // A stay holds its slot far longer than a 60-minute payment hold — the
+      // operator needs time to actually review it (see the vetting checklist
+      // in sendOwnerStayRequestAlert), and the hold must survive that review
+      // window rather than lapsing and freeing the apartment mid-decision.
+      holdExpiresAt:
+        now + (isStay ? STAY_HOLD_DURATION_MINUTES : HOLD_DURATION_MINUTES) * 60 * 1000,
       holdActive: true,
-      // The out-of-hours approval-request feature was removed — every new
-      // booking instant-books, so this is never true for a row created here.
-      // The column stays (and stays nullable) so the one request made before
-      // the removal still displays and resolves correctly in admin.
-      requiresApproval: false,
+      // Every non-stay booking instant-books (the out-of-hours approval gate
+      // this column originally supported was removed). A stay is the one
+      // remaining case that needs a human decision before the card is
+      // captured, so it reuses the same requiresApproval/approve/decline
+      // machinery that gate used — see routes.ts /approve and /decline.
+      requiresApproval: isStay,
       approvedAt: null,
       cardAuthorizedAt: null,
       reminderSentAt: null,
@@ -785,6 +823,7 @@ export class DatabaseStorage implements IStorage {
       paymentMethod,
       promoCode,
       cardFeeAmount,
+      stayNightlyRate,
       paidAt: null,
       stripePaymentIntentId: null,
       createdAt: now,
@@ -1142,6 +1181,9 @@ export class DatabaseStorage implements IStorage {
         return e.applied ? e.code : null;
       })(),
       cardFeeAmount: args.cardFeeAmount,
+      // Stays never reach this path — they go through createHold with
+      // requiresApproval:true, not the instant pay-now webhook flow.
+      stayNightlyRate: null,
       paidAt: args.paidAt,
       stripePaymentIntentId: args.stripePaymentIntentId,
       createdAt: now,

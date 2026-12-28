@@ -5,7 +5,7 @@ import { applyPromo } from "@shared/schema";
 
 export type SpaceId = "studio-1" | "studio-2" | "studio-3" | "lincoln-apartment";
 
-export type ActivityId = "production" | "meeting" | "event";
+export type ActivityId = "production" | "meeting" | "event" | "stay";
 
 export type BookingStatus = "held" | "pending" | "confirmed" | "rejected";
 
@@ -232,7 +232,22 @@ export const STUDIO_OWNER_EMAIL = "theriotmachinex@gmail.com";
 export function spaceById(id: SpaceId): Space {
   return SPACES.find((s) => s.id === id)!;
 }
+// "stay" is deliberately NOT in ACTIVITIES — it's not an hourly-rate activity
+// card in the picker, it's a separate booking mode with its own nightly-rate
+// pricing (see shared/stay-booking.ts). But admin and the confirm dialog both
+// call activityById on whatever activityId a real booking carries, so it still
+// needs a display-only entry here or those call sites throw on a stay row.
+// `rate` is unused for stays (0, never rendered) — nightly rate lives in the
+// Lincoln Pricing admin tab, not here.
+const STAY_DISPLAY_ACTIVITY: Activity = {
+  id: "stay",
+  name: "Monthly Stay",
+  rate: 0,
+  description: "Lincoln Apartment, booked as a month-plus stay.",
+};
+
 export function activityById(id: ActivityId): Activity {
+  if (id === "stay") return STAY_DISPLAY_ACTIVITY;
   return ACTIVITIES.find((a) => a.id === id)!;
 }
 
@@ -574,6 +589,54 @@ export function computePriceBreakdown(input: PriceInput): PriceBreakdown {
   };
 }
 
+// Nightly rate x nights only — no guest surcharge, cleaning fee, alcohol fee,
+// add-ons, or promo codes. Returns the same PriceBreakdown shape as the hourly
+// function above purely so the confirm dialog / summary rail can render either
+// kind of booking through one shared set of components; most of the fields are
+// zeroed out rather than genuinely meaningful for a stay.
+export function computeStayPriceBreakdown(input: {
+  nightlyRate: number;
+  nights: number;
+  paymentMethod: PaymentMethod;
+}): PriceBreakdown {
+  const base = round2(input.nightlyRate * input.nights);
+  const subtotal = base;
+  const cardFee =
+    input.paymentMethod === "card" ? computeCardSurcharge(subtotal) : 0;
+  const total = round2(subtotal + cardFee);
+  const lines: PriceLine[] = [
+    {
+      label: "Nightly rate",
+      detail: `$${input.nightlyRate}/night × ${input.nights} night${
+        input.nights === 1 ? "" : "s"
+      }`,
+      amount: base,
+    },
+  ];
+  if (cardFee > 0) {
+    lines.push({
+      label: "Card processing fee",
+      detail: "2.9% + $0.30 (Stripe, passed through, non-refundable)",
+      amount: cardFee,
+    });
+  }
+  return {
+    hours: input.nights * 24,
+    base,
+    guestSurcharge: 0,
+    guestSurchargeRate: 0,
+    cleaningFee: 0,
+    alcoholFee: 0,
+    addonsTotal: 0,
+    promoDiscount: 0,
+    promoApplied: false,
+    cardFee,
+    subtotal,
+    total,
+    lines,
+  };
+}
+
 // ----- Studio timezone anchoring -----
 // The studios are physical rooms in Brooklyn, so every slot the guest sees and
 // picks is New York wall-clock time — regardless of the guest's own browser
@@ -717,6 +780,20 @@ export function bookingsToOccupiedSlots(
 }
 
 import { bookingBlocksAvailability } from "@shared/availability";
+import {
+  validateStayDates,
+  computeStayBaseTotal,
+  isValidDateStr,
+  STAY_CHECK_IN_HOUR,
+  STAY_CHECK_OUT_HOUR,
+} from "@shared/stay-booking";
+export {
+  validateStayDates,
+  computeStayBaseTotal,
+  isValidDateStr,
+  STAY_CHECK_IN_HOUR,
+  STAY_CHECK_OUT_HOUR,
+};
 export { bookingBlocksAvailability };
 
 // ----- Night-hours notice -----

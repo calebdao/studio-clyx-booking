@@ -31,6 +31,10 @@ import {
   computeBookingPricing,
   sendRequestApprovedEmail,
   sendRequestDeclinedEmail,
+  sendOwnerStayRequestAlert,
+  sendStayRequestReceivedEmail,
+  sendStayRequestDeclinedEmail,
+  sendStayConfirmedEmail,
   sendOwnerBookingAlert,
   startHoldExpirySweeper,
 } from "./integrations";
@@ -43,6 +47,7 @@ import {
   type StudioKey,
 } from "./booking-instructions";
 import { getStayPricing, saveStayPricing } from "./stay-pricing";
+import { validateStayDates, computeStayBaseTotal } from "@shared/stay-booking";
 import { planCalendarMerge, type SpaceEvents } from "./calendar-merge";
 import { bookingBlocksAvailability } from "@shared/availability";
 import type { CreateHoldInput } from "@shared/schema";
@@ -57,6 +62,7 @@ import {
   refundPaymentIntent,
   capturePaymentIntent,
   cancelPaymentIntent,
+  createRequestPaymentIntent,
   stripeStatus,
 } from "./stripe";
 import { sendSlotTakenRefundEmail, sendOwnerCardBookingFailedAlert } from "./integrations";
@@ -595,6 +601,17 @@ export async function registerRoutes(
       if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
         throw httpError(400, "Invalid start/end timestamps.");
       }
+
+      // A monthly stay has nothing in common with the hourly booking rules
+      // below (30-min alignment, 2-hour minimum, SPACE_ACTIVITY_IDS) — it's a
+      // day-granularity check-in/check-out window with its own validation and
+      // its own approval step. Branch out before any hourly-specific check
+      // runs, rather than trying to make one validator cover both shapes.
+      if (input.activityId === "stay") {
+        await storage.expireHolds(Date.now());
+        return await handleStayBookingRequest(input, res);
+      }
+
       validateBookingRules(start, end);
       // Defensive — the booking form already only offers the activities
       // listed for the chosen space (SPACE_ACTIVITY_IDS), but that's a UI
@@ -873,6 +890,111 @@ export async function registerRoutes(
     if (released > 0) invalidateMergedBookings();
   }
 
+  // A monthly-stay booking request for Lincoln Apartment. Creates the booking
+  // row immediately (pending, requiresApproval, 24h hold — see
+  // STAY_HOLD_DURATION_MINUTES) and authorises the card WITHOUT charging it.
+  // Nothing is captured until the operator approves in admin; declining
+  // releases the authorisation. Reuses the exact approve/decline/capture
+  // machinery built for the (now-removed) out-of-hours request feature —
+  // see /api/bookings/:id/approve and /decline below.
+  async function handleStayBookingRequest(
+    input: CreateHoldInput,
+    res: Response
+  ): Promise<Response> {
+    if (input.spaceId !== "lincoln-apartment") {
+      throw httpError(400, "Monthly stays are only offered at Lincoln Apartment.");
+    }
+    if (!input.checkInDate || !input.checkOutDate) {
+      throw httpError(400, "Check-in and check-out dates are required.");
+    }
+    const pricing = getStayPricing();
+    const dates = validateStayDates({
+      checkInDate: input.checkInDate,
+      checkOutDate: input.checkOutDate,
+      minNights: pricing.minNights,
+    });
+    if (!dates.ok) {
+      throw httpError(400, dates.reason);
+    }
+
+    const conflict = await previewBookingConflict(
+      input.spaceId,
+      dates.start,
+      dates.end,
+      input.guest.email
+    );
+    if (conflict) throw httpError(409, conflict);
+
+    // Override whatever start/end the client submitted with the server-derived
+    // window — the client's copy is only ever used for its own live preview.
+    const booking = await storage.createHold({
+      ...input,
+      start: dates.start,
+      end: dates.end,
+    });
+    invalidateMergedBookings();
+
+    const baseTotal = computeStayBaseTotal({
+      nightlyRate: pricing.nightlyRate,
+      nights: dates.nights,
+    });
+    const pi = await createRequestPaymentIntent({
+      bookingId: booking.id,
+      spaceId: input.spaceId,
+      activityId: "stay",
+      guestEmail: input.guest.email,
+      baseTotal,
+    });
+    if (!pi.ok) {
+      // Don't leave a request the guest can't pay for: drop it so the slot
+      // frees up immediately and they can try again.
+      await storage.rejectBooking(booking.id);
+      invalidateMergedBookings();
+      return res
+        .status(502)
+        .json({ ok: false, error: pi.error ?? "Stripe error" });
+    }
+    if (pi.paymentIntentId) {
+      await storage.setStripePaymentIntent(booking.id, pi.paymentIntentId);
+    }
+    const stripeInfo = {
+      clientSecret: pi.clientSecret,
+      publishableKey: pi.publishableKey,
+      paymentIntentId: pi.paymentIntentId,
+      mode: pi.mode,
+      baseTotal: pi.baseTotal,
+      cardFeeAmount: pi.cardFeeAmount,
+      customerTotal: pi.customerTotal,
+    };
+
+    try {
+      const cal = await pushHoldToCalendar(booking);
+      if (cal.ok && cal.mode === "live" && "eventId" in cal && "calendarId" in cal) {
+        await storage.setGoogleEvent(
+          booking.id,
+          cal.eventId as string,
+          cal.calendarId as string
+        );
+      }
+    } catch (e) {
+      console.error(`[stay] calendar hold failed for ${booking.id}:`, e);
+    }
+
+    try {
+      await sendOwnerStayRequestAlert(booking);
+    } catch (e) {
+      console.error(`[stay] owner alert failed for ${booking.id}:`, e);
+    }
+    try {
+      await sendStayRequestReceivedEmail(booking);
+    } catch (e) {
+      console.error(`[stay] guest ack failed for ${booking.id}:`, e);
+    }
+
+    const fresh = (await storage.getBooking(booking.id)) ?? booking;
+    return res.status(201).json({ ...fresh, _stripe: stripeInfo });
+  }
+
   async function runConfirmChain(bookingId: string) {
     const booking = await storage.confirmBooking(bookingId);
     if (!booking) throw httpError(404, "Booking not found.");
@@ -901,9 +1023,16 @@ export async function registerRoutes(
         error: e instanceof Error ? e.message : String(e),
       };
     }
+    const isStay = booking.activityId === "stay";
     let email: Awaited<ReturnType<typeof sendConfirmationEmail>>;
     try {
-      email = await sendConfirmationEmail(booking);
+      // sendConfirmationEmail assumes hourly pricing (activity rate x hours)
+      // and would show nonsense on a stay — $0/hr x hundreds of hours, since
+      // the hourly ACTIVITY_LABELS rate for "stay" is 0 (see that map's
+      // comment). sendStayConfirmedEmail reads stayNightlyRate instead.
+      email = isStay
+        ? await sendStayConfirmedEmail(booking)
+        : await sendConfirmationEmail(booking);
     } catch (e) {
       console.error("resend send error", e);
       email = {
@@ -912,15 +1041,18 @@ export async function registerRoutes(
         error: e instanceof Error ? e.message : String(e),
       };
     }
-    // Place 30-min buffers before/after this confirmed booking on the calendar.
-    try {
-      await applyBookingBuffers(
-        booking.spaceId,
-        new Date(booking.start).getTime(),
-        new Date(booking.end).getTime()
-      );
-    } catch (e) {
-      console.error("booking buffer placement error", e);
+    // Place 30-min buffers before/after this confirmed booking on the
+    // calendar — meaningless at stay scale, so skip it for one.
+    if (!isStay) {
+      try {
+        await applyBookingBuffers(
+          booking.spaceId,
+          new Date(booking.start).getTime(),
+          new Date(booking.end).getTime()
+        );
+      } catch (e) {
+        console.error("booking buffer placement error", e);
+      }
     }
     // Auto-send entry instructions alongside the confirmation email.
     await sendDirectBookingInstructions(booking);
@@ -1067,10 +1199,12 @@ export async function registerRoutes(
           ? req.body.reason.trim().slice(0, 600)
           : "";
       try {
-        await sendRequestDeclinedEmail(
-          rejected ?? booking,
-          declineReason || undefined
-        );
+        const target = rejected ?? booking;
+        if (target.activityId === "stay") {
+          await sendStayRequestDeclinedEmail(target, declineReason || undefined);
+        } else {
+          await sendRequestDeclinedEmail(target, declineReason || undefined);
+        }
       } catch (e) {
         console.error(`[request] decline email failed for ${booking.id}:`, e);
       }
@@ -1194,6 +1328,14 @@ export async function registerRoutes(
       feePercent: s.feePercent,
       feeFixed: s.feeFixed,
     });
+  });
+
+  // Public: the current Lincoln Apartment stay nightly rate + minimum nights,
+  // so the booking page can show pricing and validate the minimum before the
+  // guest submits. Same settings the admin Lincoln Pricing tab edits — no
+  // guest PII here, just two numbers, so no auth needed.
+  app.get("/api/stay-pricing", (_req, res) => {
+    res.json(getStayPricing());
   });
 
   // Public (rate-limited by booking id existence): creates or updates a

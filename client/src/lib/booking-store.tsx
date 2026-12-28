@@ -47,6 +47,9 @@ export type CreateHoldClientInput = {
   activityId: Booking["activityId"];
   start: string;
   end: string;
+  // Only present (and only used server-side) for activityId "stay".
+  checkInDate?: string;
+  checkOutDate?: string;
   guest: Booking["guest"];
   guestCount: number;
   activityNote: string;
@@ -480,6 +483,18 @@ export function useStripeConfig() {
     queryKey: STRIPE_CONFIG_KEY,
     // Stripe config is effectively static for a deploy; cache aggressively.
     staleTime: 5 * 60_000,
+  });
+}
+
+// Public: current Lincoln Apartment stay pricing (nightly rate + minimum
+// nights) for the booking page. The operator can change this anytime from the
+// Lincoln Pricing admin tab, so this is cached more loosely than Stripe config.
+const PUBLIC_STAY_PRICING_KEY = ["/api/stay-pricing"] as const;
+
+export function usePublicStayPricing() {
+  return useQuery<StayPricing>({
+    queryKey: PUBLIC_STAY_PRICING_KEY,
+    staleTime: 60_000,
   });
 }
 

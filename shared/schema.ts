@@ -53,6 +53,12 @@ export const bookings = sqliteTable("bookings", {
   paymentMethod: text("payment_method").notNull().default("zelle"), // zelle | card
   promoCode: text("promo_code"), // applied promo code (e.g. JULY4WEEK), null if none
   cardFeeAmount: real("card_fee_amount").notNull().default(0), // Stripe surcharge passed to customer
+  // The nightly rate actually charged on THIS stay booking, locked in at
+  // creation. The Lincoln Pricing admin tab lets the rate change at any time,
+  // so re-deriving a stay's total from the CURRENT setting later (emails,
+  // admin display) would silently show the wrong number the moment the rate
+  // is ever changed. Null for every non-stay booking.
+  stayNightlyRate: real("stay_nightly_rate"),
   paidAt: integer("paid_at"), // epoch ms when payment cleared (Stripe webhook only; Zelle stays null)
   stripePaymentIntentId: text("stripe_payment_intent_id"),
   createdAt: integer("created_at").notNull(),
@@ -410,7 +416,7 @@ export function applyPromo(args: {
 export const bookingDtoSchema = z.object({
   id: z.string(),
   spaceId: z.enum(["studio-1", "studio-2", "studio-3", "lincoln-apartment"]),
-  activityId: z.enum(["production", "meeting", "event"]),
+  activityId: z.enum(["production", "meeting", "event", "stay"]),
   start: z.string(),
   end: z.string(),
   status: z.enum(["held", "pending", "confirmed", "rejected"]),
@@ -436,6 +442,7 @@ export const bookingDtoSchema = z.object({
   paymentMethod: z.enum(["zelle", "card"]).default("zelle"),
   promoCode: z.string().optional(),
   cardFeeAmount: z.number().default(0),
+  stayNightlyRate: z.number().optional(),
   paidAt: z.number().optional(),
   stripePaymentIntentId: z.string().optional(),
   createdAt: z.number(),
@@ -446,9 +453,19 @@ export type BookingDto = z.infer<typeof bookingDtoSchema>;
 // Schema for creating a booking via the public API (always creates a "held" booking)
 export const createHoldSchema = z.object({
   spaceId: z.enum(["studio-1", "studio-2", "studio-3", "lincoln-apartment"]),
-  activityId: z.enum(["production", "meeting", "event"]),
+  activityId: z.enum(["production", "meeting", "event", "stay"]),
+  // For a "stay" booking, start/end are still required (so the client's own
+  // live preview has an instant to compute against), but the SERVER never
+  // trusts them — it independently re-derives the actual check-in/check-out
+  // instants from checkInDate/checkOutDate via validateStayDates (fixed 3pm/
+  // 11am NY check-in/out hours, not something a client gets to pick) and
+  // ignores whatever start/end was submitted. This is the same principle as
+  // promo codes and pricing being re-derived server-side rather than trusted.
   start: z.string(),
   end: z.string(),
+  // Only present (and only used) when activityId === "stay".
+  checkInDate: z.string().optional(),
+  checkOutDate: z.string().optional(),
   guest: z.object({
     firstName: z.string().trim().min(1),
     lastName: z.string().trim().min(1),

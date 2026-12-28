@@ -7,6 +7,7 @@ import {
   PROMO_CODE,
   ADDON_CATEGORIES,
   ADDON_CATEGORY_LABELS,
+  SPACE_ACTIVITY_IDS,
 } from "@shared/schema";
 import {
   ACTIVITIES,
@@ -129,6 +130,13 @@ export default function BookPage() {
 
   const space = useMemo(() => SPACES.find((s) => s.id === spaceId)!, [spaceId]);
   const activity = useMemo(() => ACTIVITIES.find((a) => a.id === activityId)!, [activityId]);
+  // Lincoln Apartment doesn't offer Meeting/Event — see SPACE_ACTIVITY_IDS.
+  // Falls back to the full list for an unrecognized space rather than hiding
+  // every option.
+  const availableActivities = useMemo(() => {
+    const allowed = SPACE_ACTIVITY_IDS[spaceId];
+    return allowed ? ACTIVITIES.filter((a) => allowed.includes(a.id)) : ACTIVITIES;
+  }, [spaceId]);
 
   const slots = selection
     ? Math.round((selection.end.getTime() - selection.start.getTime()) / (30 * 60 * 1000))
@@ -467,6 +475,15 @@ export default function BookPage() {
                     onClick={() => {
                       setSpaceId(s.id);
                       setSelection(null);
+                      // If the currently-picked activity isn't offered at the
+                      // new space (e.g. switching from a studio, on Event, to
+                      // Lincoln), fall back to that space's first option
+                      // rather than leaving an invalid/hidden activity
+                      // selected underneath the filtered picker.
+                      const allowed = SPACE_ACTIVITY_IDS[s.id];
+                      if (allowed && !allowed.includes(activityId)) {
+                        setActivityId(allowed[0] as ActivityId);
+                      }
                     }}
                     data-testid={`button-space-${s.id}`}
                     className={cn(
@@ -525,8 +542,20 @@ export default function BookPage() {
 
           {/* Activity */}
           <Section title="Activity" eyebrow="03">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              {ACTIVITIES.map((a) => {
+            {/* Column count tracks how many options this space actually has —
+                Lincoln's single Production card would otherwise sit in a
+                3-column grid with two empty cells next to it. */}
+            <div
+              className={cn(
+                "grid gap-3",
+                availableActivities.length === 1
+                  ? "grid-cols-1 max-w-xs"
+                  : availableActivities.length === 2
+                  ? "grid-cols-1 sm:grid-cols-2"
+                  : "grid-cols-1 sm:grid-cols-3"
+              )}
+            >
+              {availableActivities.map((a) => {
                 const active = a.id === activityId;
                 return (
                   <button

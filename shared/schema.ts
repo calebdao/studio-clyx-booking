@@ -643,6 +643,19 @@ export const agentKnowledgeUpdateSchema = z.object({
 });
 export type AgentKnowledgeUpdate = z.infer<typeof agentKnowledgeUpdateSchema>;
 
+// Which activities a guest can pick at a given space. Lincoln Apartment is used
+// for production shoots (and, eventually, monthly stays) — not corporate
+// meetings or parties, so Meeting/Event are left off its list. Studios 1-3 keep
+// all three. Shared by the client (filters the Activity picker) and the server
+// (POST /api/bookings rejects a combination not listed here) so the two can
+// never disagree about what's actually bookable where.
+export const SPACE_ACTIVITY_IDS: Record<string, readonly string[]> = {
+  "studio-1": ["production", "meeting", "event"],
+  "studio-2": ["production", "meeting", "event"],
+  "studio-3": ["production", "meeting", "event"],
+  "lincoln-apartment": ["production"],
+};
+
 // Access/entry instruction templates sent on a confirmed booking. Kept in the DB
 // only (never the repo) because they contain door/lockbox codes. Studio 1 & 2
 // have a 9am–3pm ("day") and an after-hours variant; Studio 3 and Lincoln have a

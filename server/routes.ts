@@ -10,6 +10,7 @@ import {
   agentKnowledgeUpdateSchema,
   agentInstructionsUpdateSchema,
   stayPricingSchema,
+  SPACE_ACTIVITY_IDS,
   EVENT_CLEANING_FEE,
   ALCOHOL_FEE,
   guestSurchargeRate,
@@ -595,6 +596,16 @@ export async function registerRoutes(
         throw httpError(400, "Invalid start/end timestamps.");
       }
       validateBookingRules(start, end);
+      // Defensive — the booking form already only offers the activities
+      // listed for the chosen space (SPACE_ACTIVITY_IDS), but that's a UI
+      // filter, not a trust boundary: a direct POST could still set
+      // spaceId:"lincoln-apartment", activityId:"event". Reject it here too.
+      if (!SPACE_ACTIVITY_IDS[input.spaceId]?.includes(input.activityId)) {
+        throw httpError(
+          400,
+          `"${input.activityId}" isn't offered at this space.`
+        );
+      }
       await storage.expireHolds(Date.now());
 
       // Every booking instant-books by card, any hour — there is no more

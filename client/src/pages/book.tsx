@@ -114,6 +114,25 @@ export default function BookPage() {
       setBookingMode("session");
     }
   }, [spaceId, bookingMode]);
+  // Deep-link support for the /lincoln-monthly-stay SEO landing page's CTA:
+  // "/#/?space=lincoln-apartment&mode=stay" should land directly in stay
+  // mode rather than the Studio 1 default. Read once on mount from the raw
+  // hash — wouter's useSearch() reads real location.search, which is always
+  // empty under hash routing (the query lives inside the hash fragment), so
+  // it can't see this.
+  useEffect(() => {
+    const hash = window.location.hash;
+    const qIndex = hash.indexOf("?");
+    if (qIndex === -1) return;
+    const params = new URLSearchParams(hash.slice(qIndex + 1));
+    const spaceParam = params.get("space");
+    if (spaceParam && SPACES.some((s) => s.id === spaceParam)) {
+      setSpaceId(spaceParam as SpaceId);
+    }
+    if (params.get("mode") === "stay" && spaceParam === "lincoln-apartment") {
+      setBookingMode("stay");
+    }
+  }, []);
   const { data: stayPricing } = usePublicStayPricing();
   const stayDateValidation = useMemo(
     () =>

@@ -467,11 +467,22 @@ export default function BookPage() {
         </div>
         <h1 className="text-xl lg:text-[1.875rem] font-semibold leading-[1.15] tracking-tight max-w-2xl">
           Reserve a space.
-          <span className="text-muted-foreground"> Pick your room, pick your hours.</span>
+          <span className="text-muted-foreground">
+            {isStayMode ? " Pick your dates for a monthly stay." : " Pick your room, pick your hours."}
+          </span>
         </h1>
         <p className="mt-3 text-sm text-muted-foreground max-w-xl">
-          Open 24/7. Two-hour minimum. Bookings up to twelve months out, with a seven-hour lead time.
-          Confirmed instantly by card.
+          {isStayMode ? (
+            <>
+              {stayPricing?.minNights ?? 30}-night minimum. Every request is personally reviewed —
+              your card is authorised, not charged, until your stay is approved.
+            </>
+          ) : (
+            <>
+              Open 24/7. Two-hour minimum. Bookings up to twelve months out, with a seven-hour lead time.
+              Confirmed instantly by card.
+            </>
+          )}
         </p>
       </div>
 

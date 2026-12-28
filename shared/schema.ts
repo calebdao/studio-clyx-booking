@@ -669,3 +669,20 @@ export const agentInstructionsUpdateSchema = z.object({
   instructions: z.record(z.string().max(20000)),
 });
 export type AgentInstructionsUpdate = z.infer<typeof agentInstructionsUpdateSchema>;
+
+// ----- Lincoln Apartment monthly-stay pricing -----
+// Operator-configurable nightly rate + minimum nights, stored in app_settings
+// (see server/stay-pricing.ts) the same way entry instructions are — editable
+// from admin, no redeploy. This is pricing CONFIGURATION only; it doesn't yet
+// gate or power a guest-facing "book a stay" flow (date-range picker,
+// cancellation policy, any identity verification) — that's a separate,
+// not-yet-built feature. Saving a rate here has no visible effect on the site
+// until that flow exists.
+export const stayPricingSchema = z.object({
+  nightlyRate: z.number().min(1, "Nightly rate must be at least $1.").max(100000),
+  // Matches "only allow 30 days minimum" — kept editable rather than a hardcoded
+  // constant since a minimum-stay length is the kind of thing that changes
+  // seasonally without wanting a code deploy for it.
+  minNights: z.number().int().min(1).max(365).default(30),
+});
+export type StayPricing = z.infer<typeof stayPricingSchema>;

@@ -32,6 +32,8 @@ import {
   useAgentKnowledgeMutations,
   useAgentInstructions,
   useSaveAgentInstructions,
+  useStayPricing,
+  useSaveStayPricing,
   type AgentConversation,
   type AgentDraft,
 } from "@/lib/booking-store";
@@ -355,6 +357,9 @@ function AdminConsole() {
           <TabsTrigger value="instructions" data-testid="tab-instructions">
             Access Instructions
           </TabsTrigger>
+          <TabsTrigger value="stay-pricing" data-testid="tab-stay-pricing">
+            Lincoln Pricing
+          </TabsTrigger>
         </TabsList>
 
         {/* PENDING */}
@@ -496,6 +501,11 @@ function AdminConsole() {
         {/* BOOKING ACCESS-INSTRUCTION TEMPLATES */}
         <TabsContent value="instructions">
           <InstructionsTab />
+        </TabsContent>
+
+        {/* LINCOLN APARTMENT MONTHLY-STAY PRICING */}
+        <TabsContent value="stay-pricing">
+          <StayPricingTab />
         </TabsContent>
       </Tabs>
 
@@ -2879,6 +2889,120 @@ function InstructionsTab() {
         <Button size="sm" disabled={busy} onClick={doSave}>
           {busy ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" /> : null}
           Save instructions
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function StayPricingTab() {
+  const { data, isLoading } = useStayPricing();
+  const save = useSaveStayPricing();
+  const { toast } = useToast();
+  const [nightlyRate, setNightlyRate] = useState("");
+  const [minNights, setMinNights] = useState("");
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    if (data && !loaded) {
+      setNightlyRate(String(data.nightlyRate));
+      setMinNights(String(data.minNights));
+      setLoaded(true);
+    }
+  }, [data, loaded]);
+
+  const rateNum = parseFloat(nightlyRate);
+  const nightsNum = parseInt(minNights, 10);
+  const isValid =
+    Number.isFinite(rateNum) &&
+    rateNum >= 1 &&
+    Number.isInteger(nightsNum) &&
+    nightsNum >= 1;
+
+  const busy = save.isPending;
+
+  async function doSave() {
+    if (!isValid) return;
+    try {
+      await save.mutateAsync({ nightlyRate: rateNum, minNights: nightsNum });
+      toast({
+        title: "Stay pricing saved",
+        description: "No redeploy needed — this takes effect immediately.",
+      });
+    } catch (err) {
+      toast({
+        title: "Could not save",
+        description: (err instanceof Error ? err.message : "").replace(/^\d+:\s*/, ""),
+        variant: "destructive",
+      });
+    }
+  }
+
+  if (isLoading) {
+    return (
+      <div className="text-sm text-muted-foreground py-10 text-center">
+        <Loader2 className="w-4 h-4 animate-spin inline mr-2" />
+        Loading…
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4 max-w-md">
+      <div>
+        <h2 className="text-sm font-semibold">Lincoln Apartment — monthly stay pricing</h2>
+        <p className="text-xs text-muted-foreground max-w-2xl mt-0.5">
+          The nightly rate and minimum stay length for booking the Lincoln Apartment
+          as a monthly stay. This is pricing configuration only — there isn't a
+          guest-facing "book a stay" flow live yet (no date-range picker, no
+          stay-specific cancellation policy), so saving a rate here has no visible
+          effect on the site until that's built.
+        </p>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <div className="space-y-1.5">
+          <Label className="text-xs font-medium">Nightly rate (USD)</Label>
+          <Input
+            type="number"
+            step="1"
+            min="1"
+            value={nightlyRate}
+            onChange={(e) => setNightlyRate(e.target.value)}
+            placeholder="150"
+            className="font-mono"
+            data-testid="input-stay-nightly-rate"
+          />
+        </div>
+        <div className="space-y-1.5">
+          <Label className="text-xs font-medium">Minimum nights</Label>
+          <Input
+            type="number"
+            step="1"
+            min="1"
+            value={minNights}
+            onChange={(e) => setMinNights(e.target.value)}
+            placeholder="30"
+            className="font-mono"
+            data-testid="input-stay-min-nights"
+          />
+        </div>
+      </div>
+
+      {Number.isFinite(rateNum) && Number.isInteger(nightsNum) && rateNum > 0 && nightsNum > 0 && (
+        <p className="text-xs text-muted-foreground">
+          A stay at the minimum length would total{" "}
+          <span className="font-mono text-foreground">
+            ${(rateNum * nightsNum).toLocaleString()}
+          </span>{" "}
+          before any card processing fee.
+        </p>
+      )}
+
+      <div className="flex justify-end">
+        <Button size="sm" disabled={busy || !isValid} onClick={doSave} data-testid="button-save-stay-pricing">
+          {busy ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" /> : null}
+          Save pricing
         </Button>
       </div>
     </div>

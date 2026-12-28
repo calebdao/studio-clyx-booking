@@ -9,6 +9,7 @@ import {
   agentDraftActionSchema,
   agentKnowledgeUpdateSchema,
   agentInstructionsUpdateSchema,
+  stayPricingSchema,
   EVENT_CLEANING_FEE,
   ALCOHOL_FEE,
   guestSurchargeRate,
@@ -40,6 +41,7 @@ import {
   selectInstruction,
   type StudioKey,
 } from "./booking-instructions";
+import { getStayPricing, saveStayPricing } from "./stay-pricing";
 import { planCalendarMerge, type SpaceEvents } from "./calendar-merge";
 import { bookingBlocksAvailability } from "@shared/availability";
 import type { CreateHoldInput } from "@shared/schema";
@@ -1677,6 +1679,26 @@ export async function registerRoutes(
     try {
       const { instructions } = agentInstructionsUpdateSchema.parse(req.body);
       saveInstructionTemplates(instructions);
+      res.json({ ok: true });
+    } catch (e) {
+      if (e instanceof ZodError) {
+        return next(httpError(400, fromZodError(e).toString()));
+      }
+      next(e);
+    }
+  });
+
+  // Admin: read/save Lincoln Apartment's monthly-stay nightly rate + minimum
+  // nights. Configuration only for now — see server/stay-pricing.ts for why
+  // nothing guest-facing reads this yet.
+  app.get("/api/admin/stay-pricing", requireAdmin, (_req, res) => {
+    res.json(getStayPricing());
+  });
+
+  app.put("/api/admin/stay-pricing", requireAdmin, (req, res, next) => {
+    try {
+      const pricing = stayPricingSchema.parse(req.body);
+      saveStayPricing(pricing);
       res.json({ ok: true });
     } catch (e) {
       if (e instanceof ZodError) {

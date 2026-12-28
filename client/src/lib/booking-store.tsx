@@ -710,3 +710,46 @@ export function useSaveAgentInstructions() {
     },
   });
 }
+
+// ----- Lincoln Apartment monthly-stay pricing (admin "Lincoln Pricing" tab) -----
+
+export type StayPricing = { nightlyRate: number; minNights: number };
+
+const STAY_PRICING_KEY = ["/api/admin/stay-pricing"] as const;
+
+export function useStayPricing() {
+  const { adminPin } = useAdmin();
+  return useQuery<StayPricing>({
+    queryKey: STAY_PRICING_KEY,
+    enabled: !!adminPin,
+    staleTime: 30_000,
+    queryFn: async () => {
+      const res = await apiRequest(
+        "GET",
+        "/api/admin/stay-pricing",
+        undefined,
+        { headers: { "x-admin-pin": adminPin ?? "" } }
+      );
+      return (await res.json()) as StayPricing;
+    },
+  });
+}
+
+export function useSaveStayPricing() {
+  const { adminPin } = useAdmin();
+  const headers = { "x-admin-pin": adminPin ?? "" };
+  return useMutation({
+    mutationFn: async (pricing: StayPricing) => {
+      const res = await apiRequest(
+        "PUT",
+        "/api/admin/stay-pricing",
+        pricing,
+        { headers }
+      );
+      return (await res.json()) as { ok: boolean };
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: STAY_PRICING_KEY });
+    },
+  });
+}

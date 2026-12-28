@@ -1121,9 +1121,6 @@ export async function registerRoutes(
         throw httpError(400, "This request was already declined.");
       }
 
-      const approved = await storage.markRequestApproved(booking.id, Date.now());
-      invalidateMergedBookings();
-
       if (booking.paymentMethod === "card") {
         if (!booking.stripePaymentIntentId) {
           throw httpError(
@@ -1133,13 +1130,19 @@ export async function registerRoutes(
         }
         const cap = await capturePaymentIntent(booking.stripePaymentIntentId);
         if (!cap.ok) {
-          // Most likely the ~7-day authorisation window lapsed. Surface it
-          // rather than silently confirming an unpaid booking.
+          // Most likely the guest never finished entering their card (the
+          // PaymentIntent never reached requires_capture), or the ~7-day
+          // authorisation window lapsed. Don't mark this approved — leave it
+          // exactly as "needs your approval" so the vetting checklist stays
+          // visible and it's obvious a retry is still needed, rather than
+          // silently recording an approval that didn't actually happen.
           throw httpError(
             502,
-            `Could not capture the card: ${cap.error ?? "unknown error"}. The authorisation may have expired — ask the guest to pay again.`
+            `Could not capture the card: ${cap.error ?? "unknown error"}. The guest may not have finished entering their card, or the authorisation may have expired — ask them to try again.`
           );
         }
+        const approved = await storage.markRequestApproved(booking.id, Date.now());
+        invalidateMergedBookings();
         // The webhook finishes the job (confirm + emails + buffers).
         return res.json({
           ok: true,
@@ -1148,6 +1151,8 @@ export async function registerRoutes(
         });
       }
 
+      const approved = await storage.markRequestApproved(booking.id, Date.now());
+      invalidateMergedBookings();
       try {
         await sendRequestApprovedEmail(approved ?? booking);
       } catch (e) {
